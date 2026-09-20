@@ -9,7 +9,7 @@ A browser-based basketball general manager simulator. Manage an NBA team, make t
 需要 Node.js 20 或更高版本 / Requires Node.js 20 or newer.
 
 ```bash
-git clone https://github.com/jimmer-code/hardwood-gm.git
+git clone https://github.com/jimmer-code/nba2k.git
 cd hardwood-gm
 npm install
 npm run dev
