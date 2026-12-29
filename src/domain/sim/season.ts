@@ -5,7 +5,7 @@ import { rngFor } from "../rng";
 import { createDevelopmentProfile } from "../development";
 import { simulateGame, type SimPlayer, type RotationConfig } from "./game";
 import { computeChemistry } from "../chemistry";
-import type { SeasonPhase, GameType, Contract, DevelopmentState } from "../types";
+import type { BoxScoreJson, SeasonPhase, GameType, Contract, DevelopmentState, GmTactics } from "../types";
 
 export const SEASON_SIM_VERSION = "SEASON-SIM v2.2";
 
@@ -29,6 +29,8 @@ export interface LeaguePlayer {
   secondPosition?: string | null;
   age: number;
   yearsPro: number;
+  draftPick?: number | null;
+  draftRound?: number | null;
   tenure: number;
   ratings: { overall: number; threePoint: number; finishing: number; inside: number; freeThrow: number; playmaking: number; rebounding: number; perimeterD: number; interiorD: number; usageTendency: number; potential: number | null; potentialLow: number | null; potentialHigh: number | null; confidence: number };
   seasonStats: { g: number; mp: number; pts: number; reb: number; ast: number; stl: number; blk: number; tov: number; fgm: number; fga: number; tpm: number; tpa: number; ftm: number; fta: number }[];
@@ -55,7 +57,7 @@ export interface LeagueGame {
   homeScore: number | null;
   awayScore: number | null;
   status: "SCHEDULED" | "FINAL";
-  box?: unknown | null;
+  box?: BoxScoreJson | null;
 }
 
 export interface SeriesState {
@@ -89,6 +91,7 @@ export interface LeagueState {
   playoffs: PlayoffState | null;
   /** Manager-set rotation per team id (starters + minute targets). Optional: absent = auto rotation. */
   rotation?: Record<string, RotationConfig>;
+  tactics?: Record<string, GmTactics>;
   /** When true, no new injuries are generated (existing ones still heal). */
   injuriesDisabled?: boolean;
 }
@@ -305,8 +308,8 @@ function simAndApply(state: LeagueState, g: LeagueGame, report: DayReport) {
   const weekNo = Math.floor(Date.parse(g.date) / (7 * 86400000));
   const formOf = (teamId: string) => rngFor(state.seed, `form:${state.season}:${weekNo}:${teamId}`).float(-1, 1);
   const result = simulateGame(
-    { id: home.id, name: home.name, players: homePlayers.map(toSimPlayer), config: state.rotation?.[home.id] ?? null, chemistry: computeChemistry(homePlayers.map(toChem), chemCtx).overall, form: formOf(home.id) },
-    { id: away.id, name: away.name, players: awayPlayers.map(toSimPlayer), config: state.rotation?.[away.id] ?? null, chemistry: computeChemistry(awayPlayers.map(toChem), chemCtx).overall, form: formOf(away.id) },
+    { id: home.id, name: home.name, players: homePlayers.map(toSimPlayer), config: state.rotation?.[home.id] ?? null, tactics: state.tactics?.[home.id], chemistry: computeChemistry(homePlayers.map(toChem), chemCtx).overall, form: formOf(home.id) },
+    { id: away.id, name: away.name, players: awayPlayers.map(toSimPlayer), config: state.rotation?.[away.id] ?? null, tactics: state.tactics?.[away.id], chemistry: computeChemistry(awayPlayers.map(toChem), chemCtx).overall, form: formOf(away.id) },
     {
       seed: state.seed,
       salt: `game:${g.id}:${g.date}`,
@@ -571,8 +574,11 @@ function teamName(state: LeagueState, id: string): string {
 export function seasonScore(p: LeaguePlayer): number {
   const s = p.seasonStats[0];
   if (!s || s.g < 10) return 0;
-  const perG = (v: number) => v / s.g;
-  return perG(s.pts) * 1.0 + perG(s.reb) * 1.1 + perG(s.ast) * 1.5 + perG(s.stl) * 2 + perG(s.blk) * 2;
+  return production(s) / s.g;
+}
+
+export function production(line: Pick<LeaguePlayer["seasonStats"][number], "pts" | "reb" | "ast" | "stl" | "blk">) {
+  return line.pts + line.reb * 1.1 + line.ast * 1.5 + line.stl * 2 + line.blk * 2;
 }
 
 function endSeason(state: LeagueState, report: DayReport, championId: string) {
