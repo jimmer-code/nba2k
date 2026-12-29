@@ -146,6 +146,7 @@ export interface BoxScoreJson {
   /** Actual scoring plays from the fourth quarter and overtime of playoff games. */
   clutch?: {
     period: string;
+    secondsLeft?: number;
     name: string;
     teamId: string;
     action: string;

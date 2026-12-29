@@ -487,7 +487,7 @@ export function aiEvaluateTrade(
   }
   if (strategy.posture === "WIN_NOW" && !incomingCurrent && outgoingPlayers.some((p) => p.ratings.overall >= 78)) {
     tol += 5;
-    reasons.push("争冠队不会用轮换球员只换远期资产");
+    reasons.push("争冠队希望换回能立即进入主力轮换的球员。");
   }
   if (strategy.posture === "ASSET_ACCUMULATION" && outgoingPlayers.some((p) => p.age >= 27) && !incomingFuture) {
     tol += 7;

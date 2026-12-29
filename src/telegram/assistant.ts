@@ -1,6 +1,9 @@
 import fs from "node:fs";
 import { deterministicIntent, parseModelJson, type TelegramIntent } from "./intent";
-import type { TelegramSnapshot } from "./game";
+import type { TelegramPlayer, TelegramSnapshot } from "./game";
+import { money as salaryText, resolvePlayer } from "./players";
+import { LINEUP_POSITIONS, positionFit } from "../domain/positions";
+import { CBA, seasonMoney } from "../domain/salary";
 
 export interface TelegramAssistantOptions {
   baseUrl?: string;
@@ -9,7 +12,7 @@ export interface TelegramAssistantOptions {
   fetchImpl?: typeof fetch;
 }
 
-const SYSTEM_PROMPT = `你是一个 NBA2K GM Telegram 游戏的自然语言解析器。
+const SYSTEM_PROMPT = `你是这支 NBA 球队的副总经理，用中文和总经理讨论球队。记住建队方向 plan 和老板目标 goal。建议引用当前战绩、位置深度、合同或情绪，给出明确球员、取舍和下一步。只引用盘面事实，不猜测球员真实意愿。
 只返回一个 JSON 对象，不要 Markdown，不要解释 JSON 以外的内容。
 你只能选择这些 kind：read、advance、trade、sign、draft、rotation、offer、god、engine_action、advice、unknown。
 每条消息只能产出一个动作。用户说看看、预演、试试、评估、能不能时，trade/sign 的 mode 必须是 preview；用户明确说执行、成交、接受、签下、强制执行时，才是 execute。
@@ -38,6 +41,11 @@ function readKeyFile(file: string) {
 function compactSnapshot(snapshot: TelegramSnapshot) {
   return {
     team: snapshot.team,
+    plan: snapshot.plan,
+    goal: snapshot.gm.goalText,
+    trust: snapshot.gm.trust,
+    chemistry: snapshot.gm.chemistry,
+    pending: snapshot.gm.pending,
     date: snapshot.date,
     season: snapshot.season,
     phase: snapshot.phase,
@@ -46,13 +54,141 @@ function compactSnapshot(snapshot: TelegramSnapshot) {
     cap: snapshot.cap,
     roster: snapshot.roster,
     picks: snapshot.picks.slice(0, 30),
-    freeAgents: snapshot.freeAgents,
-    prospects: snapshot.prospects,
+    freeAgents: snapshot.freeAgents.slice(0, 15),
+    prospects: snapshot.prospects.slice(0, 10),
     offers: snapshot.offers,
-    draft: snapshot.draft,
+    currentPick: snapshot.draft?.nextPick,
     teams: snapshot.teams,
     events: snapshot.events.slice(0, 6),
   };
+}
+
+export const planName = { CONTENDER: "争冠", PLAYOFF: "冲季后赛", REBUILD: "年轻化重建" };
+
+export function signingOffer(s: TelegramSnapshot, p: TelegramPlayer): Extract<TelegramIntent, { kind: "sign" }> {
+  const minimum = seasonMoney(s.season).minimumSalary;
+  const inSeason = s.phase === "REGULAR_SEASON";
+  const years = inSeason || p.salary <= minimum && p.overall < 70 ? 1 : p.age >= 32 ? 2 : 3;
+  return { kind: "sign", mode: "preview", player: p.id, years, avgSalary: inSeason ? minimum : p.salary };
+}
+
+export function advise(s: TelegramSnapshot, question = ""): Extract<TelegramIntent, { kind: "advice" }> {
+  const contract = question.match(/^(?:我想知道|我们|你觉得|副总[，, ]*)?(?:(?:要不要|该不该|值得|该|能否|能不能)?续约(.+?)|(.+?)(?:该不该|要不要|值得|该|能否|能不能)续约)[吗呢？?。]*$/);
+  const subject = (contract?.[1] ?? contract?.[2])?.trim();
+  if (subject && !/谁|哪些|怎么|建议|合同|球员/.test(subject)) {
+    try {
+      const p = resolvePlayer(s.roster, subject);
+      const terms = p.extension;
+      const lines = [`${p.name} · ${p.age} 岁 · ${p.overall} OVR · ${p.position}`,
+        `年薪 ${salaryText(p.salary)}，剩 ${p.yearsLeft} 年，满意度 ${p.morale}。${p.injury ?? ""}`];
+      const actions: [string, TelegramIntent][] = [[`查看 ${p.name}`, { kind: "player", player: p.id }]];
+      if (terms) {
+        lines.push(`续约底价 ${salaryText(terms.suggestedSalary)}，首年上限 ${salaryText(terms.maxSalary)}。`);
+        if (terms.suggestedSalary > terms.maxSalary) {
+          lines.push("受 140% 续约规则和顶薪限制，现在给不到底价。建议保留鸟权，等合同到期再谈。");
+        } else {
+          const retain = s.plan === "REBUILD" ? p.age <= 25 : s.starters.includes(p) || p.overall >= 75;
+          lines.push(retain ? `他符合${planName[s.plan]}方向，建议锁定两年，合计 ${salaryText(2 * terms.suggestedSalary)}。`
+            : `按${planName[s.plan]}的计划，我会先保留薪资空间，等到期前再评估他的轮换价值。`);
+          actions.unshift(["预演两年续约", { kind: "extension", player: p.id }]);
+        }
+      } else {
+        lines.push(p.option ? "优先处理球队选项。" : "提前续约需进入赛季或选秀窗口，合同剩一到两年，且本季尚未续约。");
+        actions.unshift(["查看合同", { kind: "read", query: "contracts" }]);
+      }
+      return { kind: "advice", answer: lines.join("\n\n"), actions };
+    } catch (error) {
+      return { kind: "advice", answer: error instanceof Error ? error.message : "请指定队内球员。", actions: [["查看合同", { kind: "read", query: "contracts" }]] };
+    }
+  }
+  const healthy = s.roster.filter((p) => !p.injured);
+  const depth = LINEUP_POSITIONS.map((position) => {
+    const options = healthy.filter((p) => positionFit(p, position));
+    const second = options[1]?.overall ?? 0;
+    return { position, options, score: (options[0]?.overall ?? 0) + second * 0.6 };
+  }).sort((a, b) => a.score - b.score);
+  const focus = /三分|射手|投射|空间型/.test(question) ? "threePoint"
+    : /护筐|内防/.test(question) ? "interiorD" : /组织|控球|串联/.test(question) ? "playmaking"
+    : /外防|领防/.test(question) ? "perimeterD" : /篮板/.test(question) ? "rebounding" : undefined;
+  const skills = { threePoint: "三分", interiorD: "内防", playmaking: "组织", perimeterD: "外防", rebounding: "篮板" };
+  const { position, options } = depth[0];
+  const rebuild = s.plan === "REBUILD";
+  const grade = (p: TelegramPlayer) => {
+    const value = rebuild ? (p.potential ?? p.overall) - Math.max(0, p.age - 24) : p.overall;
+    return focus ? value * 0.4 + p.ratings[focus] * 0.6 : value;
+  };
+  const fits = (p: TelegramPlayer) => focus ? p.ratings[focus] >= 75 : positionFit(p, position) > 0;
+  const expiring = s.roster.filter((p) => p.extension).sort((a, b) => grade(b) - grade(a));
+  const lines = [`${s.team.abbr} · ${planName[s.plan]}  /  ${s.team.wins} 胜 ${s.team.losses} 负`,
+    `老板目标 · ${s.gm.goalText}，信任 ${s.gm.trust}，化学反应 ${s.gm.chemistry}。`,
+    `${position} 最缺人。能打这个位置的健康球员 ${options.length} 名${options.length ? "，前两位是 " + options.slice(0, 2).map((p) => `${p.name} ${p.overall}`).join("、") : ""}。`];
+  const actions: [string, TelegramIntent][] = [];
+  if (focus) {
+    const best = [...healthy].sort((a, b) => b.ratings[focus] - a.ratings[focus])[0];
+    if (best) lines.push(`队内${skills[focus]}最强的是 ${best.name}（${best.ratings[focus]}），健康阵容中有 ${healthy.filter(fits).length} 人达到 75。`);
+  }
+  const money = seasonMoney(s.season);
+  const space = s.cap.capSpace;
+  const over = s.cap.overSecondApron;
+  if (over) lines.push("已过第二土豪线，不能打包多人工资，回收薪资要压在送出额内。");
+  else lines.push(`${space >= 0 ? "帽下空间" : "超帽"} ${Math.abs(space).toFixed(1)}M，距第二土豪线 ${(money.secondApron - s.cap.totalSalary).toFixed(1)}M。`);
+  const extend = expiring.find((p) => p.extension!.suggestedSalary <= p.extension!.maxSalary);
+  if (expiring[0] && expiring[0] !== extend) {
+    const p = expiring[0];
+    lines.push(`${p.name} 要 ${p.extension!.suggestedSalary}M，续约上限 ${p.extension!.maxSalary}M，留到自由市场争取鸟权续签。`);
+  }
+  if (extend) {
+    lines.push(`优先留 ${extend.name}，${extend.age} 岁、${extend.overall} OVR，剩 ${extend.yearsLeft} 年。可谈 2 年，每年 ${extend.extension!.suggestedSalary}M。`);
+    actions.push([`预演续约 · ${extend.name}`, { kind: "extension", player: extend.id }]);
+  }
+  const tradeOpen = s.phase !== "PLAYOFFS" && (s.phase !== "REGULAR_SEASON" || s.date <= `${s.season}-02-06`);
+  if (tradeOpen) {
+    const reserve = s.roster.filter((p) => !p.noTrade && p.id !== extend?.id && !p.injured && !fits(p)
+      && p.overall >= 65 && !s.starters.includes(p) && (!rebuild || p.age >= 26));
+    reserve.sort((a, b) => a.morale - b.morale || b.age - a.age || a.yearsLeft - b.yearsLeft);
+    const targets = s.league.filter((p) => p.teamId !== s.team.abbr && !p.injured && !p.noTrade && fits(p)
+      && (!rebuild || p.age <= 25)).sort((a, b) => grade(b) - grade(a));
+    const deals = reserve.map((out) => ({
+      out, target: targets.find((p) => p.salary <= out.salary * (s.cap.overFirstApron ? 1 : 1.25) && p.salary >= out.salary * 0.8),
+    }));
+    const candidate = deals.find((d) => d.target) ?? deals[0];
+    if (candidate) {
+      const { out, target } = candidate;
+      const need = focus ? skills[focus] : position + " 轮换";
+      lines.push(`用替补 ${out.name}（${out.age} 岁，${out.salary}M，满意度 ${out.morale}）询价，${rebuild ? "换回年轻人或远期签" : "补强" + need}。`);
+      if (target) {
+        const delta = target.salary - out.salary;
+        const impact = delta === 0 ? "薪资持平" : (delta > 0 ? "多占" : "腾出") + Math.abs(delta).toFixed(2) + "M";
+        lines.push(`先问 ${target.teamId} 的 ${target.name}，${target.age} 岁、${target.position}、${target.overall} OVR${focus ? "、" + skills[focus] + " " + target.ratings[focus] : ""}。年薪 ${target.salary}M，${impact}。`);
+        actions.push([`预演交易 · ${target.name}`, { kind: "trade", mode: "preview", givePlayers: [out.id], receivePlayers: [target.id] }]);
+      }
+      actions.push([`询价 · ${out.name}`, { kind: "find", player: out.id }]);
+    }
+  } else if (/换|交易/.test(question)) {
+    lines.push("当前交易窗口已关闭，选秀夜可以重新问价。");
+  }
+  if (s.phase === "FREE_AGENCY" || s.phase === "REGULAR_SEASON") {
+    const budget = !s.cap.overCap ? space : s.cap.overFirstApron || s.mleUsed ? money.minimumSalary : money.midLevelException;
+    const full = s.roster.length >= (s.phase === "REGULAR_SEASON" ? CBA.maxRosterSize : CBA.offseasonRosterMax);
+    const target = !full && s.freeAgents.filter((p) => fits(p) && (s.phase === "REGULAR_SEASON" || p.bird || p.salary <= budget))
+      .sort((a, b) => grade(b) - grade(a))[0];
+    if (target) {
+      const offer = signingOffer(s, target);
+      lines.push(`自由市场可试 ${target.name}，${target.position}、${target.overall} OVR，${offer.years} 年每年 ${offer.avgSalary}M。`);
+      actions.push([`预演签约 · ${target.name}`, offer]);
+    }
+  }
+  if (s.phase === "DRAFT" || /新秀|选秀/.test(question)) {
+    const target = s.prospects.find(fits);
+    if (target) {
+      lines.push(`球探建议关注 ${target.name}，预计上限区间 ${target.scouting?.floor}–${target.scouting?.ceiling}。`);
+      actions.push([`球探卡 · ${target.name}`, { kind: "player", player: target.id, source: "prospects" }]);
+    }
+  }
+  if (s.phase === "PLAYOFFS") actions.push(["调整对位与轮换", { kind: "read", query: "tactics" }]);
+  const priority = /交易|询价|换谁/.test(question) ? "trade" : /自由|签下|签约/.test(question) ? "sign" : "extension";
+  actions.sort((a, b) => Number(b[1].kind === priority) - Number(a[1].kind === priority));
+  return { kind: "advice", answer: lines.join("\n\n"), actions };
 }
 
 export class TelegramAssistant {
@@ -71,18 +207,32 @@ export class TelegramAssistant {
   async interpret(text: string, snapshot: TelegramSnapshot): Promise<TelegramIntent> {
     const direct = deterministicIntent(text);
     if (direct) return direct;
-    if (!this.keyFile) return { kind: "unknown", reason: "这句话需要自然语言助理，但当前没有配置模型密钥。请使用“看阵容”“继续”或“开启上帝模式”等明确说法。" };
-
-    let apiKey: string;
+    const local = () => advise(snapshot, text);
+    if (/分析|短板|建议|补强|交易方向|该换谁|续约|怎么建队|怎么补|怎么办|副总|护筐|射手|领防|篮板/.test(text)) return local();
+    if (!this.keyFile) return local();
     try {
-      apiKey = readKeyFile(this.keyFile);
+      const intent = await this.modelIntent(text, snapshot);
+      if (intent.kind === "unknown") return local();
+      if (intent.kind === "advice") return { ...intent, actions: local().actions };
+      if (intent.kind === "trade") return { ...intent, force: false, mode: "preview" };
+      if (intent.kind === "sign") return { ...intent, mode: "preview" };
+      if (intent.kind === "god") return { kind: "read", query: "god" };
+      if (intent.kind !== "read") {
+        if (/是否|建议|能不能|要不要|如果|不要|[?？]/.test(text)) return local();
+        return { kind: "advice", answer: `请核对操作 · ${text}`, actions: [["确认操作", intent]] };
+      }
+      return intent;
     } catch {
-      return { kind: "unknown", reason: "自然语言助理的密钥文件不可读。你仍可以使用明确的状态、推进和上帝模式指令。" };
+      return local();
     }
+  }
+
+  private async modelIntent(text: string, snapshot: TelegramSnapshot): Promise<TelegramIntent> {
+    const apiKey = readKeyFile(this.keyFile!);
     const response = await this.fetchImpl(`${this.baseUrl}/chat/completions`, {
       method: "POST",
       headers: { "content-type": "application/json", authorization: `Bearer ${apiKey}` },
-      signal: AbortSignal.timeout(75_000),
+      signal: AbortSignal.timeout(8_000),
       body: JSON.stringify({
         model: this.model,
         temperature: 0,

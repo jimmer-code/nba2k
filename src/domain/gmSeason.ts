@@ -92,7 +92,7 @@ export function leagueNews(state: LeagueState, teamId: string, injuries: DayRepo
   const reports = [...injuries].reverse().sort((a, b) => Number(mine.has(b.playerId)) - Number(mine.has(a.playerId)));
   if (reports.length) {
     const headlines = reports.slice(0, 3).map((i) => `${mine.has(i.playerId) ? "本队 " : ""}${i.name} ${i.description}（预计 ${i.weeks} 周）`);
-    news.push(`本次新增伤病 ${reports.length} 人次 · ${headlines.join("，")}`);
+    news.splice(mine.has(reports[0].playerId) ? 0 : 2, 0, `本次新增伤病 ${reports.length} 人次 · ${headlines.join("，")}`);
   }
   return news;
 }
@@ -102,14 +102,6 @@ export interface SeasonHonor {
   player?: LeaguePlayer;
   teamId?: string;
   detail?: string;
-}
-
-function bargain(state: LeagueState, stat: Performance) {
-  const p = stat.player;
-  const salary = p.contract.years.find((year) => year.season === state.season)?.salary;
-  const late = p.draftPick && (p.draftRound === 2 || p.draftPick > 14);
-  if (late) return `${p.draftRound === 2 ? "次" : "首"}轮第 ${p.draftPick} 顺位`;
-  if (salary && salary < seasonMoney(state.season).salaryCap * 0.05) return `年薪 ${salary.toFixed(1)}M`;
 }
 
 export function seasonHonors(state: LeagueState, champion: string | null, user: string | null, review?: string): SeasonHonor[] {
@@ -151,10 +143,23 @@ export function seasonHonors(state: LeagueState, champion: string | null, user: 
   }
   const leader = [...qualified].sort((a, b) => b.points - a.points)[0];
   if (leader) award("MILESTONE", leader, `常规赛总得分榜首 · ${leader.player.name} ${leader.points} 分`);
-  const bargains = productionOrder.filter((p) => p.minutes / p.games >= 15 && bargain(state, p))
-    .sort((a, b) => Number(b.teamId === user) - Number(a.teamId === user));
-  for (const p of bargains.slice(0, 3)) {
-    award("STEAL", p, `${teamName(state, p.teamId)} · ${bargain(state, p)}，${lineText(p)}`);
+  const rotation = productionOrder.filter((p) => p.minutes / p.games >= 15);
+  const latePicks = rotation.filter(({ player: p }) =>
+    p.draftPick && (p.draftRound === 2 || (p.draftRound === 1 && p.draftPick > 14))
+  ).sort((a, b) => Number(b.teamId === user) - Number(a.teamId === user));
+  for (const p of latePicks.slice(0, 3)) {
+    const round = p.player.draftRound === 2 ? "次轮" : "首轮";
+    award("STEAL", p, `${teamName(state, p.teamId)} · ${round}第 ${p.player.draftPick} 顺位，${lineText(p)}`);
+  }
+  // Imported rosters can lack draft history. Salary alone only supports a contract highlight.
+  const budget = seasonMoney(state.season).salaryCap * 0.05;
+  for (const p of rotation) {
+    if (p.teamId !== user) continue;
+    const salary = p.player.contract.years.find((year) => year.season === state.season)?.salary;
+    if (salary && salary < budget) {
+      award("MILESTONE", p, `超值合同 · 年薪 ${salary.toFixed(1)}M，${lineText(p)}`);
+      break;
+    }
   }
   return honors;
 }
@@ -195,7 +200,14 @@ export function clutchRecap(state: LeagueState, games: LeagueGame[], user: strin
       const overtime = plays.filter((p) => p.period !== "第四节");
       const close = fourth.filter((p) => p.close);
       const selected = [...(close.length ? close : fourth).slice(-2), ...overtime.slice(-1)];
-      const call = selected.map((p) => `${p.period} ${teamName(state, p.teamId)} ${p.name} ${p.action}，${p.homeScore}-${p.awayScore}`);
+      const call = selected.map((p) => {
+        const clock = p.secondsLeft == null ? "" : ` ${Math.floor(p.secondsLeft / 60)}:${String(p.secondsLeft % 60).padStart(2, "0")}`;
+        const prior = plays[plays.indexOf(p) - 1];
+        const margin = p.homeScore - p.awayScore;
+        const previous = prior ? prior.homeScore - prior.awayScore : 0;
+        const swing = margin === 0 ? "，追平！" : margin * previous < 0 ? "，反超！" : "";
+        return `${p.period}${clock} · ${teamName(state, p.teamId)} ${p.name} ${p.action}，${p.homeScore}-${p.awayScore}${swing}`;
+      });
       const stage = g.gameNo === 7 ? " 抢七" : clincher ? " 系列赛收官" : "";
       return `${rounds[g.round ?? ""] ?? "季后赛"} G${g.gameNo}${stage} · ${teamName(state, g.homeTeamId)} ${g.homeScore}-${g.awayScore} ${teamName(state, g.awayTeamId)}\n${call.join("\n")}`;
     });

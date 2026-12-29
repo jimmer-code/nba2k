@@ -17,6 +17,15 @@ const team = {
   ],
 } satisfies BroadcastCard;
 
+const decision = {
+  kind: "decision", team: "OKC", date: "2027-01-16", trust: 72, chemistry: 56, title: "交易流言",
+  body: "交易截止日临近，记者追问球队是否考虑送走 Shai Gilgeous-Alexander。你怎么回应？",
+  choices: [
+    { label: "公开支持留队", effect: "本人满意度 +10，队友满意度 +5，老板信任 -2" },
+    { label: "愿意听取报价", effect: "本人满意度 -12，队友满意度 -4，老板信任 +3" },
+  ],
+} satisfies BroadcastCard;
+
 const player = {
   kind: "player", team: "MIL", name: "扬尼斯·阿德托昆博 Giannis Antetokounmpo",
   age: 31, position: "PF / C", contract: "剩余 3 年 · 本赛季 58.42M", status: "左膝扭伤，预计缺席 4 周",
@@ -64,8 +73,8 @@ const lottery = {
 } satisfies BroadcastCard;
 
 describe("Telegram broadcast PNG rendering", () => {
-  it("encodes and decodes all five full-size cards", async () => {
-    for (const card of [team, player, trade, bracket, lottery]) {
+  it("encodes and decodes all six full-size cards", async () => {
+    for (const card of [team, player, trade, bracket, lottery, decision]) {
       const png = renderCard(card);
       const image = await loadImage(png);
       expect(png.subarray(0, 8).toString("hex")).toBe("89504e470d0a1a0a");

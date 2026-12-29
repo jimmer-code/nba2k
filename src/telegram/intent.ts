@@ -1,3 +1,13 @@
+import type { TradeAsset } from "../domain/types";
+import type { GameService } from "../core";
+
+export type TeamPlan = "CONTENDER" | "PLAYOFF" | "REBUILD";
+export type Tactics = Parameters<GameService["setGmTactics"]>[1];
+export interface Deal {
+  partner: string;
+  give: TradeAsset[];
+  receive: TradeAsset[];
+}
 export type ReadQuery =
   | "status"
   | "roster"
@@ -6,12 +16,30 @@ export type ReadQuery =
   | "events"
   | "free_agents"
   | "prospects"
-  | "report";
+  | "report"
+  | "market"
+  | "history"
+  | "tactics"
+  | "bracket"
+  | "lottery"
+  | "god"
+  | "contracts";
 
-export type AdvanceScope = "AUTO" | "MONTH" | "DEADLINE" | "REGULAR_SEASON" | "PLAYOFF_ROUND" | "PLAYOFFS";
+export type AdvanceScope = "AUTO" | "NEXT_GAME" | "DAY" | "WEEK" | "MONTH" | "DEADLINE" | "REGULAR_SEASON" | "PLAYOFF_ROUND" | "PLAYOFFS";
 
 export type TelegramIntent =
-  | { kind: "read"; query: ReadQuery }
+  | { kind: "read"; query: ReadQuery; page?: number }
+  | { kind: "player"; player: string; source?: "roster" | "free_agents" | "prospects"; page?: number }
+  | { kind: "plan"; goal: TeamPlan }
+  | { kind: "choose"; decision: string; choice: string }
+  | { kind: "tactics"; tactics: Tactics }
+  | { kind: "find"; player?: string; pick?: string }
+  | { kind: "negotiation"; id: string; action: "view" | "accept" | "reject" }
+  | { kind: "counter"; id: string; deal: Deal }
+  | { kind: "extension"; player: string }
+  | { kind: "release"; player: string }
+  | { kind: "incoming"; id: string }
+  | { kind: "starter"; player: string; slot?: number }
   | { kind: "advance"; scope: AdvanceScope }
   | {
       kind: "trade";
@@ -42,7 +70,7 @@ export type TelegramIntent =
       value?: number;
     }
   | { kind: "engine_action"; action: "waive" | "extend" | "decline_option" | "exercise_option" | "start_new_season" | "match_offer"; params: Record<string, unknown> }
-  | { kind: "advice"; answer: string }
+  | { kind: "advice"; answer: string; actions?: [string, TelegramIntent][] }
   | { kind: "unknown"; reason?: string };
 
 const READ_ALIASES: Record<string, ReadQuery> = {
@@ -72,6 +100,25 @@ const READ_ALIASES: Record<string, ReadQuery> = {
   报告: "report",
   球队报告: "report",
   report: "report",
+  球探报告: "prospects",
+  交易: "market",
+  交易市场: "market",
+  交易谈判: "market",
+  报价: "market",
+  头条: "events",
+  联盟新闻: "events",
+  王朝: "history",
+  荣誉: "history",
+  王朝编年史: "history",
+  荣誉殿堂: "history",
+  季后赛对阵: "bracket",
+  对阵树: "bracket",
+  乐透: "lottery",
+  乐透抽签: "lottery",
+  战术: "tactics",
+  合同: "contracts",
+  上帝模式: "god",
+  战报: "status",
 };
 
 const NUMBER_WORDS: Record<string, number> = { 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5 };
@@ -123,19 +170,21 @@ function numberOf(value: unknown): number | undefined {
 }
 
 function parseAdvance(text: string): TelegramIntent | null {
-  if (/(?:打完|打完整个|推进完|一直到|推进到)\s*(?:整个)?常规赛(?:结束)?/.test(text)) {
+  if (/^(?:下一场|打下一场|模拟下一场)$/.test(text)) return { kind: "advance", scope: "NEXT_GAME" };
+  if (/^推进一周$/.test(text)) return { kind: "advance", scope: "WEEK" };
+  if (/^(?:打完|打完整个|推进完|一直到|推进到)\s*(?:整个)?常规赛(?:结束)?/.test(text)) {
     return { kind: "advance", scope: "REGULAR_SEASON" };
   }
-  if (/(?:打完整个|全部|一路打完)\s*(?:季后赛|季后赛吧)/.test(text)) {
+  if (/^(?:打完整个|打完|全部|一路打完)\s*(?:季后赛|季后赛吧)/.test(text)) {
     return { kind: "advance", scope: "PLAYOFFS" };
   }
-  if (/(?:打一轮|打下一轮|下一轮季后赛|继续季后赛)/.test(text)) {
+  if (/^(?:打一轮|打下一轮|下一轮季后赛|继续季后赛)/.test(text)) {
     return { kind: "advance", scope: "PLAYOFF_ROUND" };
   }
-  if (/(?:推进|到|走到)\s*(?:交易截止日|交易截止|截止日|交易日)/.test(text)) {
+  if (/^(?:推进到?|到|走到)\s*(?:交易截止日|交易截止|截止日|交易日)/.test(text)) {
     return { kind: "advance", scope: "DEADLINE" };
   }
-  if (/(?:推进(?:一个)?月|推进到\s*(?:下个)?月|推进到\s*\d{1,2}\s*月)/.test(text)) {
+  if (/^(?:推进(?:一个)?月|推进到\s*(?:下个)?月|推进到\s*\d{1,2}\s*月)/.test(text)) {
     return { kind: "advance", scope: "MONTH" };
   }
   if (/^(?:继续|推进|往前走|下一步|到下个决策点)[。！!，,；;\s]*$/i.test(text)) {
@@ -144,49 +193,83 @@ function parseAdvance(text: string): TelegramIntent | null {
   return null;
 }
 
-/**
- * Handle the small set of unambiguous phrases without spending a model call.
- * Anything that needs entity resolution or a basketball interpretation goes
- * through the single JSON model request instead.
- */
+function tradeSide(input: string) {
+  const assets = input.split(/[+＋、,，]/).map((s) => s.trim()).filter(Boolean);
+  const pick = /(?:首轮|次轮|二轮|一轮|签位|pk-|\b(?:r|round)\s*[12]\b)/i;
+  return { players: assets.filter((s) => !pick.test(s)), picks: assets.filter((s) => pick.test(s)) };
+}
+
+function marketIntent(text: string): TelegramIntent | null {
+  const find = text.match(/^(?:询价|兜售|挂牌|看看?送出|如果送出)\s*(.+?)(?:能换到什么|能换谁|的报价)?[？?]?$/);
+  if (find) return /(?:首轮|次轮|二轮|\b(?:r|round)\s*[12]\b)/i.test(find[1]) ? { kind: "find", pick: find[1].trim() } : { kind: "find", player: find[1].trim() };
+
+  const trade = text.match(/^(预演|评估|试试|强制执行|强制交易|执行交易|直接交易|成交|执行)?\s*(?:交易)?(?:把|用|送出)?\s*(.+?)\s*(?:换成|换回|换来|换取|换)\s*(.+?)$/);
+  if (trade && !/[？?]|能否|能不能|该不该|怎么|值得|如果|要不要|不要/.test(text)) {
+    const give = tradeSide(trade[2]);
+    const receive = tradeSide(trade[3]);
+    const force = !!trade[1]?.startsWith("强制");
+    const execute = force || ["执行交易", "直接交易", "成交", "执行"].includes(trade[1]);
+    return { kind: "trade", mode: execute ? "execute" : "preview", givePlayers: give.players, givePicks: give.picks,
+      receivePlayers: receive.players, receivePicks: receive.picks, force };
+  }
+
+  const sign = text.match(/^(预演|评估|试试|直接|执行)?\s*(?:(?:签下|签约)\s*)?(.+?)?[，,\s]*([一二两三四五]|\d+)\s*年[，,\s]*(?:年薪)?\s*(\d+(?:\.\d+)?)\s*(?:M|百万)\s*(?:签下|签约)?\s*(.*?)$/i);
+  if (sign && /签下|签约/.test(text) && !!sign[2] !== !!sign[5]) {
+    return { kind: "sign", mode: /^(?:直接|执行|签下|签约)/.test(text) ? "execute" : "preview",
+      player: (sign[2] || sign[5]).trim(), years: parseContractNumber(sign[3]), avgSalary: Number(sign[4]) };
+  }
+  return null;
+}
+
 export function deterministicIntent(input: string): TelegramIntent | null {
-  const text = input.trim();
+  const text = input.trim().replace(/[。!！]+$/, "");
   if (!text) return { kind: "unknown", reason: "请告诉我你想查看什么或做什么。" };
 
   const readKey = Object.keys(READ_ALIASES).find((key) =>
-    text === key || text === `查看${key}` || text === `看看${key}` || text === `显示${key}`,
+    text === key || text === `看${key}` || text === `查看${key}` || text === `看看${key}` || text === `显示${key}`,
   );
   if (readKey) return { kind: "read", query: READ_ALIASES[readKey] };
 
+  if (/^(?:开始|进入|开启)新赛季$/.test(text)) return { kind: "engine_action", action: "start_new_season", params: {} };
+  if (/^(?:继续选秀|到我的签位|推进选秀)$/.test(text)) return { kind: "draft", action: "advance" };
+  const draft = text.match(/^(?:选中|选下|选秀选择|选(?!秀))\s*([^？?]+)$/);
+  if (draft) return { kind: "draft", action: "pick", player: draft[1] };
+  const player = text.match(/^(?:球员卡|查看球员|看球员|球探报告|查看|看看|看)\s*(.+?)(?:的球员卡|的能力|的报告)?$/);
+  if (player && !/换|送出|交易|建议|补强|分析|阵容|薪资|短板|续约/.test(text)) return { kind: "player", player: player[1] };
+  const plan = text.match(/^(?:建队方向[为是]?|我想|我们要|我要|改为|目标)\s*(争冠|重建|年轻化|季后赛|冲击季后赛)$/);
+  if (plan) return { kind: "plan", goal: /重建|年轻/.test(plan[1]) ? "REBUILD" : plan[1] === "争冠" ? "CONTENDER" : "PLAYOFF" };
+  const market = marketIntent(text);
+  if (market) return market;
+  if (/[？?]|别|不要|能否|怎么|是否|如果|建议|可以吗|要不要/.test(text)) return null;
   const advance = parseAdvance(text);
   if (advance) return advance;
 
   if (/^(?:帮助|玩法|菜单|help)$/i.test(text)) return { kind: "read", query: "status" };
 
-  if (/(?:开启|打开|启用|开)\s*(?:上帝模式|god mode)|^上帝模式\s*(?:开启|打开|开)/i.test(text)) {
+  if (/^(?:开启|打开|启用|开)\s*(?:上帝模式|god mode)|^上帝模式\s*(?:开启|打开|开)/i.test(text)) {
     return { kind: "god", action: "enable" };
   }
-  if (/(?:关闭|关掉|禁用|关)\s*(?:上帝模式|god mode)|^上帝模式\s*(?:关闭|关)/i.test(text)) {
+  if (/^(?:关闭|关掉|禁用|关)\s*(?:上帝模式|god mode)|^上帝模式\s*(?:关闭|关)/i.test(text)) {
     return { kind: "god", action: "disable" };
   }
   const godRating = parseGodRating(text);
   if (godRating) return godRating;
-  if (/(?:无伤病|关闭伤病|不生成伤病|停止伤病)/.test(text)) {
+  if (/^(?:无伤病(?:模式)?|开启无伤病(?:模式)?|关闭伤病|不生成伤病|停止伤病)$/.test(text)) {
     return { kind: "god", action: "injuries_on" };
   }
-  if (/(?:恢复伤病|开启伤病|生成伤病)/.test(text)) {
+  if (/^(?:恢复伤病|开启伤病|生成伤病|关闭无伤病(?:模式)?)$/.test(text)) {
     return { kind: "god", action: "injuries_off" };
   }
   if (/(?:清除|治好|全部恢复).*(?:伤病|受伤)|(?:伤病|受伤).*(?:清除|治好|全部恢复)/.test(text)) {
     return { kind: "god", action: "heal" };
   }
-  if (/(?:撤销|回滚).*(?:上帝|刚才|上一步)/.test(text)) {
+  if (/^(?:撤销|回滚)(?:.*(?:上帝|刚才|上一步).*)?$/.test(text)) {
     return { kind: "god", action: "undo" };
   }
 
-  const offer = text.match(/(?:接受|同意|接下)\s*(?:第\s*)?(\d+)?\s*(?:份|个)?(?:交易)?报价/);
+  const offer = text.match(/^(?:接受|同意|接下)\s*(?:第\s*)?(\d+)?\s*(?:份|个)?(?:交易)?报价/);
   if (offer) return { kind: "offer", offerId: offer[1], accept: true };
-  const rejectOffer = text.match(/(?:拒绝|不要|放弃)\s*(?:第\s*)?(\d+)?\s*(?:份|个)?(?:交易)?报价/);
+  const rejectOffer = text.match(/^(?:拒绝|不要|放弃)\s*(?:第\s*)?(\d+)?\s*(?:份|个)?(?:交易)?报价/);
   if (rejectOffer) return { kind: "offer", offerId: rejectOffer[1], accept: false };
 
   return null;
@@ -225,7 +308,7 @@ export function normaliseModelIntent(value: unknown): TelegramIntent {
     return scope ? { kind: "advance", scope } : { kind: "unknown", reason: "请说明推进一个月、到交易截止日或打一轮季后赛。" };
   }
   if (kind === "trade") {
-    const mode = textOf(object.mode).toLowerCase() === "preview" ? "preview" : "execute";
+    const mode = textOf(object.mode).toLowerCase() === "execute" ? "execute" : "preview";
     return {
       kind: "trade",
       mode,
@@ -241,7 +324,7 @@ export function normaliseModelIntent(value: unknown): TelegramIntent {
     const option = textOf(object.option).toUpperCase() === "TO" ? "TO" : object.option === null ? null : undefined;
     return {
       kind: "sign",
-      mode: textOf(object.mode).toLowerCase() === "preview" ? "preview" : "execute",
+      mode: textOf(object.mode).toLowerCase() === "execute" ? "execute" : "preview",
       player: textOf(object.player) || undefined,
       years: numberOf(object.years),
       avgSalary: numberOf(object.avgSalary ?? object.salary),

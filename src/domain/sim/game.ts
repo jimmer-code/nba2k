@@ -446,10 +446,11 @@ export function simulateGame(
 
   const clutch: NonNullable<BoxScoreJson["clutch"]> = [];
   let period = "";
+  let secondsLeft = 0;
   const recordPlay = (line: BoxPlayerLine, action: string, close: boolean) => {
     if (!period) return;
     clutch.push({
-      period, name: line.name, teamId: line.teamId, action,
+      period, secondsLeft, name: line.name, teamId: line.teamId, action,
       homeScore: H.score, awayScore: A.score, close,
     });
   };
@@ -629,6 +630,7 @@ export function simulateGame(
       const defSide = offSide === H ? A : H;
       const margin = H.score - A.score;
       const toGo = H.possessionsLeft + A.possessionsLeft;
+      if (period) secondsLeft = Math.round((toGo - 1) * dur);
       const clutch = late && (isOT ? Math.abs(margin) <= (opts.playoff ? 10 : 7) : toGo <= 10 && Math.abs(margin) <= (opts.playoff ? 8 : 5));
       const garbage = late && !isOT && !clutch && Math.abs(margin) > 20 && toGo <= 30;
       const ctx = { clutch, garbage, period: isOT ? ("OT" as const) : ("REG" as const), homeIsOff: offSide === H };

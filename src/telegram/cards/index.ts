@@ -1,4 +1,5 @@
 import { renderBracket } from "./bracket";
+import { renderDecision } from "./decision";
 import { renderLottery } from "./lottery";
 import { renderPlayer } from "./player";
 import { renderTeam } from "./team";
@@ -10,6 +11,7 @@ export type { BroadcastCard } from "./types";
 function draw(card: BroadcastCard) {
   switch (card.kind) {
     case "team": return renderTeam(card);
+    case "decision": return renderDecision(card);
     case "player": return renderPlayer(card);
     case "trade": return renderTrade(card);
     case "bracket": return renderBracket(card);

@@ -1,39 +1,25 @@
 import fs from "node:fs";
 import path from "node:path";
-import { eq } from "drizzle-orm";
+import { and, desc, eq, or } from "drizzle-orm";
 import { createGameService, type GameService } from "../core";
 import { getDb } from "../db";
-import { draftPicks, players, teams, type PickRow, type PlayerRow } from "../db/schema";
-import { capSnapshot } from "../domain/salary";
-import type { TradeAsset, TradeParty } from "../domain/types";
-import type { AdvanceResult } from "../server/engine";
-import type { AdvanceScope, ReadQuery, TelegramIntent } from "./intent";
-
-const PHASE_LABELS: Record<string, string> = {
-  REGULAR_SEASON: "常规赛",
-  PLAYOFFS: "季后赛",
-  DRAFT: "选秀",
-  FREE_AGENCY: "自由市场",
-  OFFSEASON: "休赛期",
-};
-
-const TEAM_NAMES: Record<string, string> = {
-  ATL: "老鹰", BOS: "凯尔特人", BKN: "篮网", CHA: "黄蜂", CHI: "公牛", CLE: "骑士", DAL: "独行侠",
-  DEN: "掘金", DET: "活塞", GSW: "勇士", HOU: "火箭", IND: "步行者", LAC: "快船", LAL: "湖人",
-  MEM: "灰熊", MIA: "热火", MIL: "雄鹿", MIN: "森林狼", NOP: "鹈鹕", NYK: "尼克斯", OKC: "雷霆",
-  ORL: "魔术", PHI: "76人", PHX: "太阳", POR: "开拓者", SAC: "国王", SAS: "马刺", TOR: "猛龙",
-  UTA: "爵士", WAS: "奇才",
-};
-
-const shortId = (value: string) => (value.includes(":") ? value.split(":").slice(1).join(":") : value);
-const norm = (value: string) => value.toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "").replace(/[^a-z0-9\u4e00-\u9fff]/g, "");
-const money = (value: number | null | undefined) => value == null ? "—" : `${value.toFixed(1)}M`;
-const phaseLabel = (phase: string) => PHASE_LABELS[phase] ?? phase;
+import { draftPicks, players, games, type PlayerRow } from "../db/schema";
+import { askingSalaryFor, extensionTerms } from "../domain/freeagency";
+import { assignStarters, placeIntoSlots } from "../domain/positions";
+import { CBA } from "../domain/salary";
+import type { LeagueState } from "../domain/sim/season";
+import type { PlayerRatings, ScoutingReport } from "../domain/types";
+import type { AdvanceScope, TeamPlan, TelegramIntent } from "./intent";
+import { advise, planName } from "./assistant";
+import { home, playerPage, readPage, signPage, detail, read, type Screen, type Button } from "./screens";
+import { money, norm, resolvePlayer, shortId, TEAM_NAMES } from "./players";
+import { market, tradeDesk } from "./trade-desk";
 
 export interface TelegramPlayer {
   id: string;
   name: string;
   position: string;
+  secondPosition?: string | null;
   overall: number;
   potential: number | null;
   age: number;
@@ -42,507 +28,419 @@ export interface TelegramPlayer {
   yearsLeft: number;
   teamId: string | null;
   injured: boolean;
+  injury?: string;
+  morale: number;
+  ratings: PlayerRatings;
+  bird?: boolean;
+  option?: boolean;
+  noTrade?: boolean;
+  extension?: ReturnType<typeof extensionTerms>;
+  scouting?: ScoutingReport;
 }
 
-export interface TelegramPick {
-  id: string;
-  year: number;
-  round: number;
-  originalTeamId: string;
-  holderTeamId: string;
-  protection: unknown;
-}
-
-export interface TelegramOffer {
-  id: string;
-  fromTeam: string;
-  gives: string[];
-  wants: string[];
-  expiresOn?: string;
-}
+export type TelegramPick = ReturnType<GameService["getTeamAssets"]>["picks"][number] & { holderTeamId: string };
+export type Negotiation = ReturnType<GameService["listTradeNegotiations"]>[number];
+type GmState = ReturnType<GameService["getGmState"]>;
 
 export interface TelegramSnapshot {
   saveId: string;
-  team: { abbr: string; name: string; city: string; wins: number; losses: number; phase?: string };
+  team: { abbr: string; name: string; city: string; wins: number; losses: number; conference: "EAST" | "WEST"; rank: number };
   season: number;
   date: string;
   phase: string;
   godMode: boolean;
   injuriesDisabled: boolean;
-  cap: ReturnType<typeof capSnapshot>;
+  gm: GmState;
+  plan: TeamPlan;
+  mleUsed: boolean;
+  cap: ReturnType<GameService["getTeamAssets"]>["cap"];
   roster: TelegramPlayer[];
+  starters: TelegramPlayer[];
+  minutes: Record<string, number>;
   picks: TelegramPick[];
   freeAgents: TelegramPlayer[];
   prospects: TelegramPlayer[];
-  offers: TelegramOffer[];
+  offers: ReturnType<GameService["listInboundOffers"]>;
+  sheets: ReturnType<GameService["listOfferSheets"]>;
   events: { at: string; category: string; message: string }[];
   teams: { abbr: string; city: string; name: string }[];
-  draft: { nextPick: number | null; myNextPick: number | null } | null;
+  draft: { nextPick: number | null; myNextPick: number | null; order: ReturnType<GameService["getDraftOrder"]>; currentPickId?: string } | null;
+  series: NonNullable<LeagueState["playoffs"]>["series"];
+  form: ("W" | "L")[];
+  league: TelegramPlayer[];
+  allPicks: TelegramPick[];
 }
 
 export interface TelegramGameOptions {
   service?: GameService;
   statePath?: string;
+  seed?: number;
 }
 
-/** Direct game boundary for the standalone Telegram process. */
+interface ChatState {
+  saveId?: string;
+  lastUpdateId?: number;
+  plans?: Record<string, TeamPlan>;
+}
+
+function playerView(row: PlayerRow, season: number, teamId: string): TelegramPlayer {
+  const free = row.status === "FREE_AGENT";
+  const salary = free ? askingSalaryFor(row.contract, row.yearsPro, row.ratings.overall, row.age, season) : row.contract.years[0]?.salary ?? 0;
+  return {
+    id: shortId(row.id), name: row.name, position: row.position, secondPosition: row.secondPosition,
+    overall: row.ratings.overall, potential: row.ratings.potential, ratings: row.ratings, age: row.age,
+    salary, yearsLeft: row.contract.years.length, teamId: row.teamId ? shortId(row.teamId) : null,
+    status: row.status, injured: (row.injury?.weeksRemaining ?? 0) > 0 || row.status === "INJURED",
+    injury: row.injury ? `${row.injury.description} · ${row.injury.weeksRemaining} 周` : undefined,
+    morale: Math.round(row.satisfaction), bird: free && row.lastTeamId === teamId, noTrade: row.contract.noTrade,
+  };
+}
+
+function draftState(service: GameService, saveId: string, season: number, abbr: string, picks: TelegramPick[]) {
+  const order = service.getDraftOrder(saveId);
+  const done = picks.filter((p) => p.year === season - 1 && p.status === "EXERCISED").length;
+  const next = order[done];
+  const mine = order.findIndex((slot, i) => i >= done && slot.holderTeamId === abbr);
+  const current = next && picks.find((p) => p.status === "OWNED" && p.year === season - 1 && p.round === next.round
+    && p.holderTeamId === abbr && p.originalTeamId === (next.originalTeamId ?? next.holderTeamId));
+  return { order, nextPick: next ? done + 1 : null, myNextPick: mine < 0 ? null : mine + 1, currentPickId: current?.id };
+}
+
+function advanceMode(s: TelegramSnapshot, scope: AdvanceScope): Parameters<GameService["advanceGm"]>[1] {
+  if (s.phase === "FREE_AGENCY" && (scope === "DAY" || scope === "AUTO")) return "DAY";
+  if (s.phase === "PLAYOFFS") {
+    if (scope === "AUTO" || scope === "PLAYOFF_ROUND") return "PLAYOFF_ROUND";
+    if (scope === "PLAYOFFS" || scope === "NEXT_GAME") return scope;
+    throw new Error("季后赛请选择下一场或打一轮。");
+  }
+  if (s.phase !== "REGULAR_SEASON") throw new Error("请先处理休赛期事务。");
+  if (scope === "PLAYOFFS" || scope === "PLAYOFF_ROUND") throw new Error("季后赛尚未开始。");
+  if (scope === "DEADLINE" || (scope === "REGULAR_SEASON" && s.date < `${s.season}-02-06`)) return "TRADE_DEADLINE";
+  return scope === "AUTO" ? "MONTH" : scope;
+}
+
 export class TelegramGame {
   readonly service: GameService;
   readonly statePath: string;
+  private readonly seed?: number;
 
   constructor(options: TelegramGameOptions = {}) {
     this.service = options.service ?? createGameService();
     this.statePath = options.statePath ?? process.env.NBA2K_TELEGRAM_STATE_PATH ?? path.join(process.cwd(), "data", "telegram-state.json");
+    this.seed = options.seed;
   }
 
-  private stateFiles() {
-    return [this.statePath, path.join(path.dirname(this.statePath), "mcp-current.json")];
-  }
-
-  private readState(): { saveId?: string; lastUpdateId?: number } {
+  private readState(file = this.statePath): ChatState {
     try {
-      return JSON.parse(fs.readFileSync(this.statePath, "utf8")) as { saveId?: string; lastUpdateId?: number };
-    } catch {
-      return {};
+      return JSON.parse(fs.readFileSync(file, "utf8"));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
+      throw new Error("无法读取本地会话，已暂停写入。");
     }
   }
 
-  private readSaveId(): string | null {
-    for (const file of this.stateFiles()) {
-      try {
-        const value = JSON.parse(fs.readFileSync(file, "utf8")) as { saveId?: unknown };
-        const saveId = typeof value.saveId === "string" ? value.saveId : null;
-        if (saveId && this.service.getSave(saveId)) return saveId;
-      } catch {
-        // A missing or old state pointer simply means that the bot needs a save.
-      }
-    }
-    const latest = this.service.listSaves()[0];
-    if (latest) {
-      this.writeSaveId(latest.id);
-      return latest.id;
-    }
-    return null;
-  }
-
-  private writeSaveId(saveId: string) {
+  private updateState(patch: ChatState) {
+    const next = { ...this.readState(), ...patch, at: new Date().toISOString() };
     fs.mkdirSync(path.dirname(this.statePath), { recursive: true, mode: 0o700 });
-    const current = this.readState();
-    fs.chmodSync(path.dirname(this.statePath), 0o700);
-    fs.writeFileSync(this.statePath, JSON.stringify({ ...current, saveId, at: new Date().toISOString() }) + "\n", { mode: 0o600 });
-    fs.chmodSync(this.statePath, 0o600);
+    const temp = this.statePath + ".tmp";
+    fs.writeFileSync(temp, JSON.stringify(next) + "\n", { mode: 0o600 });
+    fs.renameSync(temp, this.statePath);
   }
 
-  clearSavePointer() {
-    const current = this.readState();
-    delete current.saveId;
-    fs.mkdirSync(path.dirname(this.statePath), { recursive: true, mode: 0o700 });
-    fs.chmodSync(path.dirname(this.statePath), 0o700);
-    fs.writeFileSync(this.statePath, JSON.stringify({ ...current, at: new Date().toISOString() }) + "\n", { mode: 0o600 });
-    fs.chmodSync(this.statePath, 0o600);
-    const legacy = path.join(path.dirname(this.statePath), "mcp-current.json");
-    try { fs.unlinkSync(legacy); } catch { /* stale legacy pointer is optional */ }
+  currentSaveId() {
+    const current = this.readState().saveId;
+    if (current && this.service.getSave(current)) return current;
+    const legacy = this.readState(path.join(path.dirname(this.statePath), "mcp-current.json")).saveId;
+    const id = legacy && this.service.getSave(legacy) ? legacy : this.service.listSaves()[0]?.id;
+    if (id) this.updateState({ saveId: id });
+    return id ?? null;
   }
 
-  /** Telegram update IDs are the only durable transport state we keep. */
+  requireSaveId() {
+    const id = this.currentSaveId();
+    if (!id) throw new Error("请先发送 /nba 选择球队。");
+    return id;
+  }
+
   shouldProcessUpdate(updateId: number) {
     const last = this.readState().lastUpdateId;
     return last === undefined || updateId > last;
   }
 
   markUpdateProcessed(updateId: number) {
-    fs.mkdirSync(path.dirname(this.statePath), { recursive: true, mode: 0o700 });
-    fs.chmodSync(path.dirname(this.statePath), 0o700);
-    const current = this.readState();
-    fs.writeFileSync(this.statePath, JSON.stringify({ ...current, lastUpdateId: updateId, at: new Date().toISOString() }) + "\n", { mode: 0o600 });
-    fs.chmodSync(this.statePath, 0o600);
+    this.updateState({ lastUpdateId: updateId });
   }
 
-  currentSaveId() {
-    return this.readSaveId();
-  }
-
-  requireSaveId() {
-    const saveId = this.readSaveId();
-    if (!saveId) throw new Error("还没有存档。发送 /nba，然后选择球队，或直接说“开湖人档”。");
-    return saveId;
-  }
-
-  async createSave(teamInput: string) {
-    const team = this.resolveStaticTeam(teamInput);
-    const created = await this.service.createSave({ name: `Telegram-${team}-${Date.now()}`, teamId: team });
+  async createSave(input: string) {
+    const value = norm(input);
+    const teamId = Object.entries(TEAM_NAMES).find(([abbr, name]) => norm(abbr) === value || norm(name) === value)?.[0];
+    if (!teamId) throw new Error(`找不到球队「${input}」，请使用球队缩写。`);
+    const { saveId } = await this.service.createSave({ name: `Telegram-${teamId}-${Date.now()}`, teamId, seed: this.seed });
     try {
-      const snapshot = await this.snapshot(created.saveId);
-      this.writeSaveId(created.saveId);
+      this.service.startGmCareer(saveId);
+      const snapshot = this.snapshot(saveId);
+      this.updateState({ saveId });
       return snapshot;
     } catch (error) {
-      this.service.deleteSave(created.saveId);
+      this.service.deleteSave(saveId);
       throw error;
     }
   }
 
-  resolveStaticTeam(input: string) {
-    const value = norm(input);
-    const found = Object.entries(TEAM_NAMES).find(([abbr, name]) => norm(abbr) === value || norm(name) === value);
-    if (!found) throw new Error(`找不到球队“${input}”。可以使用球队缩写，例如 LAL、BOS、DEN。`);
-    return found[0];
-  }
-
-  private resolveTeam(saveId: string, input: string) {
-    const value = norm(input);
-    const rows = getDb().select().from(teams).where(eq(teams.saveId, saveId)).all();
-    const exact = rows.filter((team) => [team.abbr, team.name, team.city, `${team.city}${team.name}`].some((v) => norm(v) === value));
-    if (exact.length === 1) return shortId(exact[0].id);
-    const loose = rows.filter((team) => [team.abbr, team.name, team.city, `${team.city}${team.name}`].some((v) => norm(v).includes(value) || value.includes(norm(v))));
-    if (loose.length === 1) return shortId(loose[0].id);
-    if (loose.length > 1) throw new Error(`球队名称不唯一：${loose.map((team) => team.abbr).join("、")}`);
-    throw new Error(`找不到球队“${input}”。`);
-  }
-
-  private indexes(saveId: string) {
-    const db = getDb();
-    const playerRows = db.select().from(players).where(eq(players.saveId, saveId)).all();
-    const pickRows = db.select().from(draftPicks).where(eq(draftPicks.saveId, saveId)).all();
-    return { db, playerRows, pickRows };
-  }
-
-  private resolvePlayer(saveId: string, input: string, rows = this.indexes(saveId).playerRows) {
-    const value = norm(input);
-    const byId = rows.find((player) => shortId(player.id) === input || player.id === input);
-    if (byId) return byId;
-    const exact = rows.filter((player) => norm(player.name) === value);
-    if (exact.length === 1) return exact[0];
-    const loose = rows.filter((player) => norm(player.name).includes(value) || value.includes(norm(player.name)));
-    if (loose.length === 1) return loose[0];
-    if (loose.length > 1) throw new Error(`球员名称不唯一：${loose.slice(0, 8).map((player) => `${player.name}（${shortId(player.id)}）`).join("、")}`);
-    throw new Error(`找不到球员“${input}”。`);
-  }
-
-  private resolvePick(saveId: string, input: string, rows = this.indexes(saveId).pickRows) {
-    const value = norm(input);
-    const byId = rows.find((pick) => shortId(pick.id) === input || pick.id === input);
-    if (byId) return byId;
-    const year = input.match(/20\d{2}/)?.[0];
-    const round = /(?:二轮|次轮|r2|round\s*2)/i.test(input) ? 2 : /(?:首轮|一轮|r1|round\s*1)/i.test(input) ? 1 : undefined;
-    const team = Object.keys(TEAM_NAMES).find((abbr) => value.includes(norm(abbr)));
-    const candidates = rows.filter((pick) =>
-      (!year || String(pick.year) === year)
-      && (round === undefined || pick.round === round)
-      && (!team || shortId(pick.originalTeamId) === team || shortId(pick.holderTeamId) === team),
-    );
-    if (candidates.length === 1) return candidates[0];
-    if (candidates.length > 1) {
-      throw new Error(`选秀权不唯一：${candidates.slice(0, 8).map((pick) => `${pick.year}年${pick.round === 1 ? "首轮" : "次轮"}（${shortId(pick.id)}）`).join("、")}`);
-    }
-    throw new Error(`找不到选秀权“${input}”。`);
-  }
-
-  private playerView(row: PlayerRow): TelegramPlayer {
-    return {
-      id: shortId(row.id),
-      name: row.name,
-      position: row.position,
-      overall: row.ratings.overall,
-      potential: row.ratings.potential ?? null,
-      age: row.age,
-      status: row.status,
-      salary: row.contract.years[0]?.salary ?? 0,
-      yearsLeft: row.contract.years.length,
-      teamId: row.teamId ? shortId(row.teamId) : null,
-      injured: Boolean(row.injury && row.injury.weeksRemaining > 0),
-    };
-  }
-
-  async snapshot(saveId = this.requireSaveId()): Promise<TelegramSnapshot> {
+  snapshot(saveId = this.requireSaveId()): TelegramSnapshot {
     const save = this.service.getSave(saveId);
-    if (!save) throw new Error("当前存档不存在，请重新开档。");
-    const phaseState = this.service.getPhaseState(saveId);
-    const userTeamFull = String(phaseState.userTeamId ?? "");
-    const userTeamId = shortId(userTeamFull);
-    const { db, playerRows, pickRows } = this.indexes(saveId);
-    const team = db.select().from(teams).where(eq(teams.id, userTeamFull)).get();
-    if (!team) throw new Error("当前存档没有找到执教球队。");
+    if (!save) throw new Error("存档不存在，请重新开档。");
+    const db = getDb();
+    const ps = this.service.getPhaseState(saveId);
+    const teamId = String(ps.userTeamId);
+    const abbr = shortId(teamId);
     const overview = this.service.getLeagueOverview(saveId);
-    const liveTeam = [...overview.east, ...overview.west].find((row) => row.abbr === team.abbr);
-    const rosterRows = playerRows.filter((player) => player.teamId === userTeamFull && ["ACTIVE", "INJURED"].includes(player.status));
-    const roster = rosterRows.map((player) => this.playerView(player)).sort((a, b) => b.overall - a.overall);
-    const pickViews = pickRows.filter((pick) => pick.holderTeamId === userTeamFull && pick.status === "OWNED").map((pick) => ({
-      id: shortId(pick.id), year: pick.year, round: pick.round, originalTeamId: shortId(pick.originalTeamId), holderTeamId: shortId(pick.holderTeamId), protection: pick.protection,
-    }));
-    const cap = this.service.getTeamAssets(saveId, userTeamId).cap;
-    const freeAgents = playerRows
-      .filter((player) => player.status === "FREE_AGENT")
-      .sort((a, b) => b.ratings.overall - a.ratings.overall)
-      .slice(0, 18)
-      .map((player) => this.playerView(player));
-    const prospects = playerRows
-      .filter((player) => player.status === "PROSPECT" && (save.phase !== "DRAFT" || player.draftYear === save.season))
-      .sort((a, b) => b.ratings.overall - a.ratings.overall)
-      .slice(0, 18)
-      .map((player) => this.playerView(player));
-    const rawOffers = this.service.listInboundOffers(saveId);
-    const offers = rawOffers.map((offer) => ({ id: offer.id, fromTeam: offer.fromTeam, gives: offer.giveNames, wants: offer.wantNames, expiresOn: offer.expiresOn }));
-    const events = this.service.getEvents(saveId, 8).map((event) => ({ at: event.at, category: event.category, message: event.message }));
-    const teamRows = db.select().from(teams).where(eq(teams.saveId, saveId)).all().map((row) => ({ abbr: row.abbr, city: row.city, name: row.name }));
-    let draft: TelegramSnapshot["draft"] = null;
-    if (save.phase === "DRAFT") {
-      const order = this.service.getDraftOrder(saveId);
-      const done = pickRows.filter((pick) => pick.year === save.season - 1 && pick.status === "EXERCISED").length;
-      const next = order[done];
-      const mine = order.find((slot) => slot.holderTeamId === userTeamId && slot.pickNumber > done)?.pickNumber ?? null;
-      draft = { nextPick: next?.pickNumber ?? null, myNextPick: mine };
+    const standings = overview.east.some((t) => t.abbr === abbr) ? overview.east : overview.west;
+    const team = standings.find((t) => t.abbr === abbr);
+    if (!team) throw new Error("存档缺少执教球队。");
+    const roster: TelegramPlayer[] = [];
+    const league: TelegramPlayer[] = [];
+    const freeAgents: TelegramPlayer[] = [];
+    const options = new Set(ps[`toPending:${save.season}`] as string[] | undefined);
+    const extended = new Set(ps[`extended:${save.season}`] as string[] | undefined);
+    for (const row of db.select().from(players).where(eq(players.saveId, saveId)).all()) {
+      if (row.status === "FREE_AGENT") {
+        freeAgents.push(playerView(row, save.season, teamId));
+      } else if (row.teamId && (row.status === "ACTIVE" || row.status === "INJURED")) {
+        const player = playerView(row, save.season, teamId);
+        league.push(player);
+        if (row.teamId !== teamId) continue;
+        player.option = options.has(player.id);
+        if (save.phase !== "FREE_AGENCY" && player.yearsLeft >= 1 && player.yearsLeft <= 2 && !extended.has(row.id)) {
+          player.extension = extensionTerms(row, save.season);
+        }
+        roster.push(player);
+      }
     }
+    const strongest = (a: TelegramPlayer, b: TelegramPlayer) => b.overall - a.overall || a.name.localeCompare(b.name);
+    roster.sort(strongest);
+    freeAgents.sort(strongest);
+    const prospects = this.service.scoutUpcomingClass(saveId).map((p): TelegramPlayer => ({
+      id: p.id, name: p.name, position: p.position, age: p.age, overall: p.ratings.overall, potential: p.ratings.potential,
+      ratings: p.ratings, morale: 70, salary: 0, yearsLeft: 0, teamId: null, status: "PROSPECT", injured: false, scouting: p.scouting,
+    })).sort((a, b) => (b.potential ?? b.overall) - (a.potential ?? a.overall) || strongest(a, b));
+    const rotation = (ps.rotation as LeagueState["rotation"])?.[abbr];
+    const healthy = roster.filter((p) => !p.injured);
+    const saved = placeIntoSlots(healthy, rotation?.starters ?? []);
+    const starters = (saved.every(Boolean) ? saved : assignStarters(healthy)).filter((p) => p !== null);
+    const ledger = db.select().from(draftPicks).where(eq(draftPicks.saveId, saveId)).all().map((p) => ({
+      id: shortId(p.id), year: p.year, round: p.round, status: p.status, protection: p.protection,
+      originalTeamId: shortId(p.originalTeamId), holderTeamId: shortId(p.holderTeamId),
+    })).sort((a, b) => a.year - b.year || a.round - b.round || a.originalTeamId.localeCompare(b.originalTeamId));
+    const allPicks = ledger.filter((p) => p.status === "OWNED");
+    const recent = db.select({ home: games.homeTeamId, a: games.homeScore, b: games.awayScore }).from(games)
+      .where(and(eq(games.saveId, saveId), eq(games.season, save.season), eq(games.status, "FINAL"),
+        or(eq(games.homeTeamId, teamId), eq(games.awayTeamId, teamId)))).orderBy(desc(games.date)).limit(10).all();
+    const gm = this.service.getGmState(saveId);
     return {
-      saveId,
-      team: { abbr: team.abbr, name: team.name, city: team.city, wins: liveTeam?.wins ?? team.wins, losses: liveTeam?.losses ?? team.losses, phase: team.aiPhase },
-      season: save.season,
-      date: save.currentDate,
-      phase: save.phase,
-      godMode: save.godMode,
-      injuriesDisabled: phaseState.injuriesDisabled !== false,
-      cap,
-      roster,
-      picks: pickViews,
-      freeAgents,
-      prospects,
-      offers,
-      events,
-      teams: teamRows,
-      draft,
+      saveId, season: save.season, date: save.currentDate, phase: save.phase, godMode: save.godMode,
+      team: { abbr, city: team.city, name: team.name, wins: team.wins, losses: team.losses,
+        conference: team.conference === "EAST" ? "EAST" : "WEST", rank: standings.indexOf(team) + 1 },
+      injuriesDisabled: ps.injuriesDisabled !== false, gm, plan: this.readState().plans?.[saveId] ?? gm.goal,
+      mleUsed: Boolean(ps[`mleUsed:${save.season}`]),
+      cap: this.service.getTeamAssets(saveId, abbr).cap, roster, starters, minutes: rotation?.minutes ?? {},
+      picks: allPicks.filter((p) => p.holderTeamId === abbr), freeAgents, prospects,
+      offers: this.service.listInboundOffers(saveId), sheets: this.service.listOfferSheets(saveId),
+      events: this.service.getEvents(saveId, 24).map(({ at, category, message }) => ({ at, category, message })),
+      teams: [...overview.east, ...overview.west].map(({ abbr, city, name }) => ({ abbr, city, name })),
+      draft: save.phase === "DRAFT" ? draftState(this.service, saveId, save.season, abbr, ledger) : null,
+      series: (ps.playoffs as LeagueState["playoffs"])?.series ?? [],
+      form: recent.reverse().map((g) => ((g.a! > g.b!) === (g.home === teamId) ? "W" : "L")), league, allPicks,
     };
   }
 
-  statusText(snapshot: TelegramSnapshot) {
-    const lines = [
-      `${snapshot.team.city}${snapshot.team.name}｜${snapshot.date}｜${phaseLabel(snapshot.phase)}`,
-      `战绩 ${snapshot.team.wins}胜${snapshot.team.losses}负｜总薪资 ${money(snapshot.cap.totalSalary)}｜帽空间 ${money(snapshot.cap.capSpace)}`,
-      `阵容 ${snapshot.roster.length} 人｜选秀权 ${snapshot.picks.length} 枚｜待处理报价 ${snapshot.offers.length} 份`,
-      `上帝模式：${snapshot.godMode ? "开启" : "关闭"}｜伤病生成：${snapshot.injuriesDisabled ? "关闭" : "开启"}`,
-    ];
-    if (snapshot.phase === "DRAFT" && snapshot.draft) {
-      lines.push(snapshot.draft.nextPick === snapshot.draft.myNextPick ? `当前第 ${snapshot.draft.nextPick} 顺位，轮到你选人` : `当前第 ${snapshot.draft.nextPick ?? "—"} 顺位，你的下一签 ${snapshot.draft.myNextPick ?? "—"}`);
+  async dispatch(intent: TelegramIntent, saveId = this.requireSaveId()) {
+    return this.play(intent, this.snapshot(saveId)).text;
+  }
+
+  play(intent: TelegramIntent, s = this.snapshot()): Screen {
+    const { saveId, gm, team } = s;
+    const service = this.service;
+    const refresh = (message: string) => home(this.snapshot(saveId), message);
+    switch (intent.kind) {
+      case "read":
+        if (intent.query === "market") return market(service, s, intent.page);
+        if (intent.query === "report") return this.play(advise(s), s);
+        return readPage(s, intent.query, intent.page);
+      case "unknown":
+        return detail(intent.reason ?? "试试「看阵容」或「分析交易方向」。", [[read("副总建议", "report")]]);
+      case "advice": {
+        const rows = (intent.actions ?? []).map((action) => [action]);
+        const goals: TeamPlan[] = ["CONTENDER", "PLAYOFF", "REBUILD"];
+        rows.push(goals.map((goal): Button => [`${s.plan === goal ? "✓ " : ""}${planName[goal]}`, { kind: "plan", goal }]));
+        return detail(intent.answer, rows);
+      }
+      case "plan": {
+        this.updateState({ plans: { ...this.readState().plans, [saveId]: intent.goal } });
+        const updated = { ...s, plan: intent.goal };
+        return this.play(advise(updated), updated);
+      }
+      case "player":
+        return playerPage(s, intent);
+      case "choose":
+        return refresh(service.resolveGmDecision(saveId, intent.decision, intent.choice));
+      case "advance": {
+        if (gm.pending) return home(s);
+        if (s.draft && intent.scope === "AUTO") return this.play({ kind: "draft", action: "advance" }, s);
+        const result = service.advanceGm(saveId, advanceMode(s, intent.scope));
+        const next = this.snapshot(saveId);
+        const games = result.userGames ?? [];
+        const wins = games.filter((g) => g.win).length;
+        const last = games.at(-1);
+        const lines = [games.length ? `本段 ${wins} 胜 ${games.length - wins} 负` : `推进 ${result.days} 天`];
+        if (last) {
+          lines.push(`${team.abbr} ${last.myScore}–${last.oppScore} ${last.opponent}${last.ot ? " · 加时" : ""}`);
+          const scorer = last.topPerformers[0];
+          if (scorer) lines.push(`${scorer.name}  ${scorer.pts} 分 · ${scorer.reb} 篮板 · ${scorer.ast} 助攻`);
+        }
+        if (result.clutch?.length) lines.push("", ...result.clutch);
+        if (result.champion) lines.push(`${s.season} 年总冠军  ${result.champion}`);
+        if (s.phase === "FREE_AGENCY") lines.push(...result.notes.slice(-2));
+        for (const note of result.notes) {
+          if (note.startsWith("交易截止日")) lines.push(note.replace("AI 交易", "交易"));
+        }
+        return home(next, lines.join("\n"));
+      }
+      case "find":
+      case "negotiation":
+      case "incoming":
+      case "trade":
+      case "offer":
+      case "counter": {
+        const result = tradeDesk(service, s, intent);
+        return typeof result === "string" ? refresh(result) : result;
+      }
+      case "draft": {
+        if (!s.draft) throw new Error("选秀夜尚未开始，可先看球探报告。");
+        const mine = s.draft.myNextPick === s.draft.nextPick && s.draft.nextPick !== null;
+        if (intent.action === "advance" && mine) return readPage(s, "prospects");
+        if (intent.action === "pick" && !mine) throw new Error("还没轮到你的签位，先推进到我方顺位。");
+        if (intent.action === "pick" && !intent.player) throw new Error("请点选一名新秀。");
+        const pick = intent.action === "pick" ? resolvePlayer(s.prospects, intent.player!) : null;
+        const selected = service.makeDraftPick(saveId, pick ? { prospectId: pick.id } : { untilUser: true });
+        const picks = selected.slice(-3).map((p) => `${p.round === 1 ? "首轮" : "次轮"}第 ${p.pickNumber} 顺位 · ${p.teamId} 选中 ${p.prospect}`);
+        return refresh([pick ? "选秀结果" : `已揭晓 ${selected.length} 个签位`, ...picks].join("\n"));
+      }
+      case "tactics":
+        service.setGmTactics(saveId, intent.tactics);
+        return readPage(this.snapshot(saveId), "tactics");
+      case "starter": {
+        const player = resolvePlayer(s.roster, intent.player);
+        if (intent.slot === undefined) {
+          const choices: Button[][] = s.starters.map((p, slot) => [[`替换 ${p.name}`, { ...intent, slot }]]);
+          return detail(`让 ${player.name} 进入首发，谁来带替补？`, choices);
+        }
+        const ids = s.starters.map((p, slot) => slot === intent.slot ? player.id : p.id);
+        service.setRotation(saveId, team.abbr, ids, s.minutes);
+        return refresh(`${player.name} 进入首发。`);
+      }
+      case "rotation": {
+        if (intent.starters.length !== 5) throw new Error("首发需要正好 5 名球员。");
+        const ids = intent.starters.map((name) => resolvePlayer(s.roster, name).id);
+        const minutes = Object.fromEntries(Object.entries(intent.minutes ?? {}).map(([name, min]) => {
+          if (min < 0 || min > 48) throw new Error("每人上场时间应在 0 到 48 分钟之间。");
+          return [resolvePlayer(s.roster, name).id, min];
+        }));
+        service.setRotation(saveId, team.abbr, ids, minutes);
+        return refresh("已调整首发轮换。");
+      }
+      case "sign": {
+        if (!intent.player || intent.years === undefined || intent.avgSalary === undefined) {
+          throw new Error("签约时写明球员、年限和年薪，如「预演 3 年 25M 签下 A」。");
+        }
+        const p = resolvePlayer(s.freeAgents, intent.player);
+        if (s.sheets.some((sheet) => shortId(sheet.playerId) === p.id)) return readPage(s, "contracts");
+        const args = [saveId, p.id, intent.years, intent.avgSalary, intent.option ?? null] as const;
+        const preview = service.previewFaOffer(...args);
+        if (intent.mode === "preview" || !preview.accepted) return signPage(s, p, preview);
+        const signed = service.submitFaOffer(...args);
+        return refresh(signed.accepted ? `签约成功 · ${p.name}，${intent.years} 年，每年 ${money(intent.avgSalary)}。` : signed.reason ?? "谈判未果。");
+      }
+      case "extension": {
+        const p = resolvePlayer(s.roster, intent.player);
+        const ext = p.extension;
+        if (!ext) throw new Error("当前合同不在提前续约窗口。");
+        const blocked = ext.suggestedSalary > ext.maxSalary;
+        const rows: Button[][] = blocked ? [] : [[
+          [`续约 2 年 · ${money(ext.suggestedSalary)}/年`, { kind: "engine_action", action: "extend", params: { playerId: p.id, extraYears: 2, avgSalary: ext.suggestedSalary } }],
+        ]];
+        return detail(`${p.name} · 剩 ${p.yearsLeft} 年\n经纪人底价 ${money(ext.suggestedSalary)}/年，至少 2 年。\n按 140% 规则及个人顶薪，首年最高 ${money(ext.maxSalary)}。${blocked ? "\n上限低于要价，考虑到期后用鸟权留人。" : ""}`, rows);
+      }
+      case "release": {
+        const p = resolvePlayer(s.roster, intent.player);
+        const contract = service.getTeamAssets(saveId, team.abbr).contracts.find((c) => c.id === p.id)!;
+        const guaranteed = contract.contract.years.reduce((total, y) => total + y.salary, 0);
+        return detail(`裁掉 ${p.name} 将留下 ${money(guaranteed)} 保障薪资，本赛季无法回签。`,
+          [[["确认裁员", { kind: "engine_action", action: "waive", params: { playerId: p.id } }], read("取消", "roster")]]);
+      }
+      case "engine_action": {
+        const params = intent.params;
+        if (intent.action === "start_new_season") {
+          if (s.roster.length > CBA.maxRosterSize) return detail(`开幕夜最多 ${CBA.maxRosterSize} 人，请先裁掉 ${s.roster.length - CBA.maxRosterSize} 人。`, [[read("调整名单", "roster")]]);
+          if (s.sheets.length || s.roster.some((p) => p.option)) return readPage(s, "contracts");
+          service.startNewSeason(saveId);
+          return refresh(`${s.season - 1}–${s.season} 赛季揭幕。`);
+        }
+        if (intent.action === "match_offer") {
+          const result = service.respondOfferSheet(saveId, String(params.sheetId), params.match === true);
+          return refresh(`${result.player} · ${result.matched ? "已匹配报价留队" : "放弃匹配"}`);
+        }
+        const p = resolvePlayer(s.roster, String(params.player ?? params.playerId ?? ""));
+        if (intent.action === "extend") {
+          const result = service.extendContract(saveId, p.id, Number(params.extraYears), Number(params.avgSalary));
+          return refresh(result.extended ? `${p.name} 已续约 ${params.extraYears} 年。` : result.reason);
+        }
+        if (intent.action === "waive") {
+          service.waivePlayer(saveId, p.id, { stretch: params.stretch === true });
+          return refresh(`已裁掉 ${p.name}。`);
+        }
+        if (intent.action === "decline_option") service.declineOption(saveId, p.id);
+        else service.exerciseOption(saveId, p.id);
+        return refresh(`${p.name} · 已${intent.action === "decline_option" ? "放弃" : "执行"}球队选项。`);
+      }
+      case "god": {
+        if (intent.action === "enable" || intent.action === "disable") {
+          const result = service.setGodMode(saveId, intent.action === "enable");
+          return refresh(result.godMode ? "上帝模式已开启。" : "上帝模式已关闭。");
+        }
+        if (!s.godMode) return detail("上帝模式当前关闭。", [[read("上帝模式", "god")]]);
+        if (intent.action === "set_rating") {
+          if (!intent.player || !intent.field || intent.value === undefined) throw new Error("需要球员、属性和目标值。");
+          const p = resolvePlayer([...s.league, ...s.freeAgents], intent.player);
+          const value = intent.field === "usageTendency" ? intent.value / 100 : intent.value;
+          const applied = service.godOp(saveId, "setRating", { playerId: p.id, field: intent.field, value });
+          const labels = { overall: "总评", inside: "篮下", finishing: "终结", threePoint: "三分", freeThrow: "罚球", playmaking: "组织",
+            rebounding: "篮板", perimeterD: "外防", interiorD: "内防", potential: "潜力", usageTendency: "球权倾向" };
+          const actual = intent.field === "usageTendency" ? `${Math.round(Number(applied.value) * 100)}%` : applied.value;
+          return refresh(`${p.name} · ${labels[intent.field]} 已调到 ${actual}。`);
+        }
+        if (intent.action === "undo") {
+          service.godOp(saveId, "undo", {});
+          return refresh("已撤销上一次上帝操作。");
+        }
+        if (intent.action === "heal") {
+          service.godOp(saveId, "healAllInjuries", {});
+          return refresh("全联盟伤病已清除。");
+        }
+        const enabled = intent.action === "injuries_on";
+        service.godOp(saveId, "setNoInjuries", { enabled });
+        return refresh(enabled ? "无伤病模式已开启。" : "已恢复伤病。");
+      }
     }
-    return lines.join("\n");
-  }
-
-  formatRead(snapshot: TelegramSnapshot, query: ReadQuery) {
-    if (query === "status") return this.statusText(snapshot);
-    if (query === "roster") {
-      return [`${snapshot.team.abbr} 阵容`, ...snapshot.roster.map((player, index) =>
-        `${index + 1}. ${player.name}｜${player.position}｜${player.overall} OVR｜${player.age}岁｜${money(player.salary)}${player.injured ? "｜伤停" : ""}`)].join("\n");
-    }
-    if (query === "cap") {
-      return [`${snapshot.team.abbr} 薪资`, `总薪资 ${money(snapshot.cap.totalSalary)}`, `帽空间 ${money(snapshot.cap.capSpace)}`,
-        `奢侈税线：${snapshot.cap.overTax ? "已超过" : "未超过"}`, `第一土豪线：${snapshot.cap.overFirstApron ? "已超过" : "未超过"}`, `第二土豪线：${snapshot.cap.overSecondApron ? "已超过" : "未超过"}`].join("\n");
-    }
-    if (query === "picks") {
-      return [`${snapshot.team.abbr} 选秀权`, ...snapshot.picks.slice(0, 30).map((pick, index) =>
-        `${index + 1}. ${pick.year}年${pick.round === 1 ? "首轮" : "次轮"}｜${shortId(pick.originalTeamId)} 原签｜${shortId(pick.holderTeamId)} 持有`)].join("\n");
-    }
-    if (query === "events") {
-      return ["近期事件", ...(snapshot.events.length ? snapshot.events.map((event) => `${event.at.slice(0, 10)}｜${event.message}`) : ["还没有事件记录。"])].join("\n");
-    }
-    if (query === "free_agents") {
-      return ["自由市场前 18 名", ...snapshot.freeAgents.map((player, index) => `${index + 1}. ${player.name}｜${player.position}｜${player.overall} OVR｜${money(player.salary)}`)].join("\n");
-    }
-    if (query === "prospects") {
-      return ["新秀池", ...snapshot.prospects.map((player, index) => `${index + 1}. ${player.name}｜${player.position}｜${player.overall} OVR｜预估潜力 ${player.potential ?? "未知"}`)].join("\n");
-    }
-    return this.statusText(snapshot) + "\n\n球队报告暂时收敛为状态、阵容和薪资三块；你可以直接问我短板和交易方向。";
-  }
-
-  private tradeAsset(kind: "PLAYER" | "PICK", row: PlayerRow | PickRow): TradeAsset {
-    return { kind, id: shortId(row.id) } as TradeAsset;
-  }
-
-  private resolveTrade(saveId: string, intent: Extract<TelegramIntent, { kind: "trade" }>) {
-    const { playerRows, pickRows } = this.indexes(saveId);
-    const save = this.service.getSave(saveId)!;
-    const userTeam = shortId(String(this.service.getPhaseState(saveId).userTeamId ?? ""));
-    const givePlayers = (intent.givePlayers ?? []).map((input) => this.resolvePlayer(saveId, input, playerRows));
-    const receivePlayers = (intent.receivePlayers ?? []).map((input) => this.resolvePlayer(saveId, input, playerRows));
-    const givePicks = (intent.givePicks ?? []).map((input) => this.resolvePick(saveId, input, pickRows));
-    const receivePicks = (intent.receivePicks ?? []).map((input) => this.resolvePick(saveId, input, pickRows));
-    const partnerFromInput = intent.partner ? this.resolveTeam(saveId, intent.partner) : null;
-    const receiveOwners = [
-      ...receivePlayers.map((player) => player.teamId ? shortId(player.teamId) : null),
-      ...receivePicks.map((pick) => shortId(pick.holderTeamId)),
-    ].filter((value): value is string => Boolean(value) && value !== userTeam);
-    const partner = partnerFromInput ?? receiveOwners[0];
-    if (!partner) throw new Error("交易需要对方球队，或至少写出你想得到的球员/选秀权。");
-    if (receiveOwners.some((owner) => owner !== partner)) throw new Error("这是一笔两队交易，请把得到的资产限定在同一支对方球队。");
-    if (givePlayers.some((player) => player.teamId !== `${saveId}:${userTeam}`)) throw new Error("送出的球员不在你的阵容中。");
-    if (givePicks.some((pick) => pick.holderTeamId !== `${saveId}:${userTeam}`)) throw new Error("送出的选秀权不归你持有。");
-    if (receivePlayers.some((player) => player.teamId !== `${saveId}:${partner}`)) throw new Error("得到的球员不属于指定对方球队。");
-    if (receivePicks.some((pick) => pick.holderTeamId !== `${saveId}:${partner}`)) throw new Error("得到的选秀权不属于指定对方球队。");
-    if (!givePlayers.length && !givePicks.length) throw new Error("请说明你要送出的球员或选秀权。");
-    if (!receivePlayers.length && !receivePicks.length) throw new Error("请说明你想得到的球员或选秀权。");
-    return {
-      save,
-      parties: [
-        { teamId: userTeam, gives: [...givePlayers.map((player) => this.tradeAsset("PLAYER", player)), ...givePicks.map((pick) => this.tradeAsset("PICK", pick))], receives: [...receivePlayers.map((player) => this.tradeAsset("PLAYER", player)), ...receivePicks.map((pick) => this.tradeAsset("PICK", pick))] },
-        { teamId: partner, gives: [...receivePlayers.map((player) => this.tradeAsset("PLAYER", player)), ...receivePicks.map((pick) => this.tradeAsset("PICK", pick))], receives: [...givePlayers.map((player) => this.tradeAsset("PLAYER", player)), ...givePicks.map((pick) => this.tradeAsset("PICK", pick))] },
-      ] satisfies TradeParty[],
-    };
-  }
-
-  private formatTradeResult(validation: { legal: boolean; issues?: { severity: string; message: string }[] }, feedback: { verdict?: { feedback?: string; reasons?: string[] } }[] = []) {
-    const lines = [validation.legal ? "交易规则预演通过。" : "交易没有通过规则校验。"];
-    for (const issue of validation.issues ?? []) lines.push(`${issue.severity === "BLOCKER" ? "阻止" : "提示"}：${issue.message}`);
-    for (const item of feedback) {
-      if (item.verdict?.feedback) lines.push(`对方经理：${item.verdict.feedback}`);
-      if (item.verdict?.reasons?.length) lines.push(`原因：${item.verdict.reasons.join("；")}`);
-    }
-    return lines.join("\n");
-  }
-
-  private async runTrade(saveId: string, intent: Extract<TelegramIntent, { kind: "trade" }>) {
-    const resolved = this.resolveTrade(saveId, intent);
-    const validation = this.service.validateTradeOnServer(saveId, resolved.parties);
-    const feedback = this.service.getAiTradeFeedback(saveId, resolved.parties);
-    const preview = this.formatTradeResult(validation, feedback);
-    if (intent.mode === "preview") return preview;
-    if (!validation.legal && !intent.force) return preview + "\n\n如果你已经开启上帝模式并确实要强制成交，请明确说“强制执行”。";
-    const result = intent.force ? this.service.godForceTrade(saveId, resolved.parties) : this.service.executeTrade(saveId, resolved.parties, { note: "Telegram 自然语言指令" });
-    if (!result.executed) return this.formatTradeResult(result.validation, result.aiFeedback);
-    return `交易已完成。\n${preview}\n\n${this.statusText(await this.snapshot(saveId))}`;
-  }
-
-  private async runSign(saveId: string, intent: Extract<TelegramIntent, { kind: "sign" }>) {
-    if (!intent.player || intent.years === undefined || intent.avgSalary === undefined) {
-      return "签约需要明确球员、年限和年薪，例如“预演 3 年 25M 签下某某”。如果只想听建议，直接说“分析自由市场”。";
-    }
-    const player = this.resolvePlayer(saveId, intent.player);
-    const option = intent.option ?? null;
-    const preview = this.service.previewFaOffer(saveId, shortId(player.id), Math.round(intent.years), intent.avgSalary, option);
-    const lines = [`${preview.player ?? player.name}：${preview.accepted ? "这份合同可接受" : "这份合同不会被接受"}`, `${preview.terms.years} 年，年薪 ${money(preview.terms.avgSalary)}${preview.terms.option === "TO" ? "，末年球队选项" : ""}`, `加盟意愿 ${preview.interest}/100`];
-    if (preview.reason) lines.push(`原因：${preview.reason}`);
-    if (preview.alternative) lines.push(`预算内可行方案：${preview.alternative.years} 年，年薪 ${money(preview.alternative.avgSalary)}`);
-    if (intent.mode === "preview" || !preview.accepted) return lines.join("\n");
-    const result = this.service.submitFaOffer(saveId, shortId(player.id), Math.round(intent.years), intent.avgSalary, option);
-    lines.push(result.accepted ? "\n合同已提交并接受。" : `\n合同没有成交${result.reason ? `：${result.reason}` : "。"}`);
-    return lines.join("\n") + `\n\n${this.statusText(await this.snapshot(saveId))}`;
-  }
-
-  private async runAdvance(saveId: string, scope: AdvanceScope) {
-    const snapshot = await this.snapshot(saveId);
-    let mode: Parameters<GameService["advanceSim"]>[1];
-    if (scope === "AUTO") {
-      if (snapshot.phase === "PLAYOFFS") mode = "PLAYOFF_ROUND";
-      else if (snapshot.phase === "REGULAR_SEASON") mode = "MONTH";
-      else return "当前阶段需要明确动作。选秀请说“继续选秀”或直接说球员名；自由市场请说“开始新赛季”或具体签约。";
-    } else if (scope === "MONTH") mode = "MONTH";
-    else if (scope === "DEADLINE") mode = "TRADE_DEADLINE";
-    else if (scope === "REGULAR_SEASON") mode = "REGULAR_SEASON";
-    else if (scope === "PLAYOFF_ROUND") mode = "PLAYOFF_ROUND";
-    else mode = "PLAYOFFS";
-    const result = this.service.advanceSim(saveId, mode);
-    return this.formatAdvance(result, await this.snapshot(saveId));
-  }
-
-  private formatAdvance(result: AdvanceResult, snapshot: TelegramSnapshot) {
-    const lines = [`推进 ${result.days} 天，完成 ${result.gamesPlayed} 场比赛。`];
-    for (const game of result.userGames ?? []) lines.push(`${game.date} 对 ${game.opponent}：${game.win ? "胜" : "负"} ${game.myScore}-${game.oppScore}`);
-    for (const note of result.notes.slice(-5)) lines.push(note);
-    if (result.injuries.length) lines.push(`伤病：${result.injuries.map((item) => `${item.name}（${item.weeks}周）`).join("、")}`);
-    if (result.phaseChanged) lines.push(`阶段变化：${phaseLabel(result.phaseChanged)}`);
-    lines.push("", this.statusText(snapshot));
-    return lines.join("\n");
-  }
-
-  private async runDraft(saveId: string, intent: Extract<TelegramIntent, { kind: "draft" }>) {
-    const snapshot = await this.snapshot(saveId);
-    if (snapshot.phase !== "DRAFT") return "当前不在选秀阶段。";
-    const prospectId = intent.player ? shortId(this.resolvePlayer(saveId, intent.player).id) : undefined;
-    const picked = this.service.makeDraftPick(saveId, { prospectId });
-    const labels = picked.map((item) => `第 ${item.pickNumber} 顺位：${item.prospect ?? "跳过"}`).join("；");
-    return `选秀已推进。${labels}\n\n${this.statusText(await this.snapshot(saveId))}`;
-  }
-
-  private async runGod(saveId: string, intent: Extract<TelegramIntent, { kind: "god" }>) {
-    if (intent.action === "enable" || intent.action === "disable") {
-      const result = this.service.setGodMode(saveId, intent.action === "enable");
-      return `${result.godMode ? "上帝模式已开启" : "上帝模式已关闭"}。\n\n${this.statusText(await this.snapshot(saveId))}`;
-    }
-    const snapshot = await this.snapshot(saveId);
-    if (!snapshot.godMode) return "上帝模式当前关闭。请先说“开启上帝模式”，再使用伤病、撤销或强制操作。";
-    if (intent.action === "set_rating") {
-      if (!intent.player || !intent.field || intent.value === undefined) return "调整能力值需要球员、字段和目标值，例如“把约基奇的三分调到 95”。";
-      const playerId = shortId(this.resolvePlayer(saveId, intent.player).id);
-      const value = intent.field === "usageTendency" ? intent.value / 100 : intent.value;
-      this.service.godOp(saveId, "setRating", { playerId, field: intent.field, value });
-      const labels: Record<string, string> = { overall: "综合评分", inside: "篮下", finishing: "终结", threePoint: "三分", freeThrow: "罚球", playmaking: "组织", rebounding: "篮板", perimeterD: "外防", interiorD: "内防", potential: "潜力", usageTendency: "球权倾向" };
-      const displayValue = intent.field === "usageTendency" ? `${intent.value}%` : intent.value;
-      return `已将 ${intent.player} 的 ${labels[intent.field] ?? intent.field} 调整为 ${displayValue}。\n\n${this.statusText(await this.snapshot(saveId))}`;
-    }
-    const operations: Record<string, [string, Record<string, unknown>]> = {
-      injuries_on: ["setNoInjuries", { enabled: true }],
-      injuries_off: ["setNoInjuries", { enabled: false }],
-      heal: ["healAllInjuries", {}],
-      undo: ["undo", {}],
-    };
-    const [op, params] = operations[intent.action];
-    const result = this.service.godOp(saveId, op, params) as { healed?: number };
-    const detail = result.healed !== undefined ? `，处理 ${result.healed} 人` : "";
-    return `上帝操作已完成${detail}。\n\n${this.statusText(await this.snapshot(saveId))}`;
-  }
-
-  private async runOffer(saveId: string, intent: Extract<TelegramIntent, { kind: "offer" }>) {
-    const snapshot = await this.snapshot(saveId);
-    if (!snapshot.offers.length) return "当前没有待处理的交易报价。";
-    let offer = intent.offerId ? snapshot.offers.find((item) => item.id === intent.offerId) : undefined;
-    if (!offer && intent.offerId && /^\d+$/.test(intent.offerId)) offer = snapshot.offers[Number(intent.offerId) - 1];
-    if (!offer && snapshot.offers.length === 1) offer = snapshot.offers[0];
-    if (!offer) return `当前有 ${snapshot.offers.length} 份报价，请说“接受第 1 份报价”或“拒绝第 2 份报价”。`;
-    const result = this.service.respondInboundOffer(saveId, offer.id, intent.accept);
-    return `${intent.accept ? "已接受" : "已拒绝"} ${offer.fromTeam} 的报价${result.reason ? `：${result.reason}` : "。"}\n\n${this.statusText(await this.snapshot(saveId))}`;
-  }
-
-  private async runRotation(saveId: string, intent: Extract<TelegramIntent, { kind: "rotation" }>) {
-    if (intent.starters.length !== 5) return "首发需要正好 5 名球员。";
-    const snapshot = await this.snapshot(saveId);
-    const ids = intent.starters.map((input) => shortId(this.resolvePlayer(saveId, input).id));
-    this.service.setRotation(saveId, snapshot.team.abbr, ids, intent.minutes);
-    return `轮换已更新：${ids.join("、")}。\n\n${this.statusText(await this.snapshot(saveId))}`;
-  }
-
-  private async runEngineAction(saveId: string, intent: Extract<TelegramIntent, { kind: "engine_action" }>) {
-    const params = { ...intent.params };
-    const rawPlayer = typeof params.player === "string" ? params.player : typeof params.playerId === "string" ? params.playerId : undefined;
-    if (rawPlayer) params.playerId = shortId(this.resolvePlayer(saveId, rawPlayer).id);
-    let result: unknown;
-    if (intent.action === "start_new_season") result = this.service.startNewSeason(saveId);
-    else if (intent.action === "match_offer") result = this.service.respondOfferSheet(saveId, String(params.sheetId), params.match === true);
-    else if (intent.action === "waive") result = this.service.waivePlayer(saveId, String(params.playerId), { stretch: params.stretch === true });
-    else if (intent.action === "extend") result = this.service.extendContract(saveId, String(params.playerId), Number(params.extraYears), Number(params.avgSalary));
-    else if (intent.action === "decline_option") result = this.service.declineOption(saveId, String(params.playerId));
-    else result = this.service.exerciseOption(saveId, String(params.playerId));
-    return `操作已完成：${JSON.stringify(result, null, 0)}\n\n${this.statusText(await this.snapshot(saveId))}`;
-  }
-
-  async dispatch(intent: TelegramIntent, saveId = this.requireSaveId()): Promise<string> {
-    if (intent.kind === "read") return this.formatRead(await this.snapshot(saveId), intent.query);
-    if (intent.kind === "advice") return intent.answer;
-    if (intent.kind === "unknown") return intent.reason ?? "我没有识别出明确动作。你可以说“看阵容”“推进一个月”“分析交易”或直接告诉我想交易谁。";
-    if (intent.kind === "advance") return this.runAdvance(saveId, intent.scope);
-    if (intent.kind === "trade") return this.runTrade(saveId, intent);
-    if (intent.kind === "sign") return this.runSign(saveId, intent);
-    if (intent.kind === "draft") return this.runDraft(saveId, intent);
-    if (intent.kind === "god") return this.runGod(saveId, intent);
-    if (intent.kind === "offer") return this.runOffer(saveId, intent);
-    if (intent.kind === "rotation") return this.runRotation(saveId, intent);
-    return this.runEngineAction(saveId, intent);
   }
 }
 
 export function helpText() {
   return [
-    "你可以直接用自然语言玩：",
-    "看阵容、看薪资、看选秀权、看事件、看自由市场、看新秀",
-    "继续、推进一个月、到交易截止日、打一轮季后赛",
-    "分析交易、预演签约、把某某换成某某、选某个新秀",
-    "开启上帝模式、关闭上帝模式、把某球员的三分调到 95、无伤病、恢复伤病、撤销上帝操作",
-    "",
-    "涉及交易或签约时，请写清楚球员、球队、年限和年薪。自由市场结束后说“开始新赛季”。规则由引擎直接裁决。",
-  ].join("\n");
+    "在总控看战报，点球员查看能力卡并询价。想谈价，先试探对方的首轮签，再决定是否加码。",
+    "副总听得懂「我要重建」「分析短板」「续约谁」「看约基奇」。",
+    "交易可说「预演把 A 换成 B」或「询价 A」。多项筹码用 + 连接，选秀权写 2029 OKC 首轮。",
+    "签约可说「预演 3 年 25M 签下 A」。阵容里的球员可以换进首发、提前续约或裁掉。",
+    "说「继续」推进到决策点，季后赛可以逐场调整。上帝模式默认关闭，输入 /god 查看。",
+  ].join("\n\n");
 }

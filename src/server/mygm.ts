@@ -1,4 +1,4 @@
-import { and, count, desc, eq, sql } from "drizzle-orm";
+import { and, count, desc, eq, like, sql } from "drizzle-orm";
 import { getDb } from "@/db";
 import { awards, events, players, saves, teams, type SaveRow } from "@/db/schema";
 import { adjust, goals, newCareer, type GmCareer } from "@/domain/gm";
@@ -95,7 +95,7 @@ export function careerFor(save: SaveRow) {
 
 export function careerView(saveId: string, career: GmCareer, chemistry: number) {
   const trades = getDb().select({ message: events.message }).from(events)
-    .where(and(eq(events.saveId, saveId), eq(events.category, "TRADE")))
+    .where(and(eq(events.saveId, saveId), eq(events.category, "TRADE"), like(events.message, "交易完成%")))
     .orderBy(desc(sql`rowid`)).limit(2).all();
   const { goal, trust, tactics, pending } = career;
   return {
@@ -104,7 +104,7 @@ export function careerView(saveId: string, career: GmCareer, chemistry: number) 
       id: pending.id, title: pending.title, body: pending.body,
       choices: pending.choices.map(({ id, label, effect }) => ({ id, label, effect })),
     },
-    news: [...career.news, ...trades.map((t) => `最近交易 · ${t.message}`)],
+    news: [...career.news, ...trades.map((t) => t.message)],
     history: history(saveId),
   };
 }

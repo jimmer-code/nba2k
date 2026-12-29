@@ -22,6 +22,17 @@ export interface TeamCard {
   starters: { position: string; name: string; overall: number }[];
 }
 
+export interface DecisionCard {
+  kind: "decision";
+  team: string;
+  date: string;
+  trust: number;
+  chemistry: number;
+  title: string;
+  body: string;
+  choices: { label: string; effect: string }[];
+}
+
 export interface PlayerCard {
   kind: "player";
   team: string;
@@ -31,7 +42,7 @@ export interface PlayerCard {
   contract: string;
   status: string;
   ratings: PlayerRatings;
-  morale: number;
+  morale: number | null;
   personality: string;
   tags: string[];
 }
@@ -69,4 +80,4 @@ export interface LotteryCard {
   revealed: number;
 }
 
-export type BroadcastCard = TeamCard | PlayerCard | TradeCard | BracketCard | LotteryCard;
+export type BroadcastCard = TeamCard | DecisionCard | PlayerCard | TradeCard | BracketCard | LotteryCard;

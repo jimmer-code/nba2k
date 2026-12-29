@@ -113,7 +113,8 @@ describe("总经理生涯", () => {
     expect(history.season).toBe(2027);
     expect(history.allNba).toHaveLength(5);
     expect(history.allNba[0]).toBe(history.mvp);
-    expect(history.steals.length).toBeGreaterThan(0);
+    expect(history.steals).toEqual([]);
+    expect(history.milestones.join(" ")).toContain("超值合同");
     expect(history.milestones.join(" ")).toContain("冠军旗帜");
     expect(history.milestones.join(" ")).toContain("老板信任");
     expect(history.milestones.join(" ")).toContain("单场");
@@ -150,6 +151,10 @@ describe("总经理生涯", () => {
     advanceGm(saveId, "PLAYOFFS");
     const secondYear = getGmState(saveId).history;
     expect(secondYear.map((entry) => entry.season)).toEqual([2028, 2027]);
+    expect(secondYear[0].steals.length).toBeGreaterThan(0);
+    for (const steal of secondYear[0].steals) {
+      expect(steal).toMatch(/首轮第 (1[5-9]|2\d|30) 顺位|次轮第 \d+ 顺位/);
+    }
     expect(secondYear[1]).toEqual(history);
   }, 180_000);
 

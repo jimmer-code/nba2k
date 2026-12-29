@@ -763,7 +763,7 @@ function runSimulation(saveId: string, mode: AdvanceMode, marketDiag?: Record<st
   // up for their new teams for the rest of the season.
   const deadlineDate = `${state.season}-02-06`;
   let deadlineDone = Boolean((phaseState as Record<string, unknown>)[`deadlineMarket:${state.season}`]);
-  // A month step must land on the deadline itself. Without this cap, a
+  // A month step and shorter interactive GM advances must land on the deadline itself. Without this cap, a
   // 30-day jump from Jan 19 lands on Feb 7 and silently skips the GM's last
   // legal day to act. We process the market at Feb 6 before simulating that
   // day's games on the next explicit advance.
@@ -774,7 +774,7 @@ function runSimulation(saveId: string, mode: AdvanceMode, marketDiag?: Record<st
     if (state.currentDate > deadlineDate) throw new EngineError("DEADLINE_PASSED", `本赛季交易截止日（${deadlineDate}）已过`);
     stepDays = Math.floor((Date.parse(`${deadlineDate}T00:00:00Z`) - Date.parse(`${state.currentDate}T00:00:00Z`)) / 86_400_000);
     deadlineCapped = true;
-  } else if (mode === "MONTH" && state.phase === "REGULAR_SEASON" && state.currentDate < deadlineDate) {
+  } else if ((mode === "MONTH" || (gm && (mode === "WEEK" || mode === "NEXT_GAME"))) && state.phase === "REGULAR_SEASON" && state.currentDate < deadlineDate) {
     const daysToDeadline = Math.max(0, Math.floor((Date.parse(`${deadlineDate}T00:00:00Z`) - Date.parse(`${state.currentDate}T00:00:00Z`)) / 86_400_000));
     if (daysToDeadline <= stepDays) {
       stepDays = daysToDeadline;
@@ -1601,7 +1601,7 @@ export function requestTradeOffers(saveId: string, gives: { kind: "PLAYER" | "PI
   offers.map((o) => {
     const negotiationId = `tn-${hashSeed(`${saveId}:${save.season}:${userShort}:${o.teamId}:${gives.map((a) => `${a.kind}:${a.id}`).sort().join("|")}`).toString(36)}`;
     const previous = existing.find((n) => n.id === negotiationId);
-    const negotiation: TradeNegotiation = previous && previous.expiresOn >= createdOn && ["OPEN", "READY"].includes(previous.status)
+    const negotiation: TradeNegotiation = previous && liveNegotiation(previous, teams, createdOn)
       ? previous
       : {
           id: negotiationId,
@@ -1729,10 +1729,22 @@ function persistTradeNegotiations(saveId: string, values: TradeNegotiation[]) {
     .run();
 }
 
+function liveNegotiation(item: TradeNegotiation, teams: TradeTeam[], date: string) {
+  if (item.expiresOn < date || !["OPEN", "READY"].includes(item.status)) return false;
+  const owns = (id: string, assets: OfferAssetRef[]) => {
+    const team = teams.find((t) => t.id === id);
+    return team && assets.every((asset) => asset.kind === "PLAYER"
+      ? team.players.some((p) => p.id === asset.id)
+      : team.picks.some((p) => p.id === asset.id && p.status === "OWNED"));
+  };
+  return owns(item.userTeam, item.userGives) && owns(item.fromTeam, item.aiGives);
+}
+
 function negotiationView(saveId: string, values: TradeNegotiation[]): LabeledTradeNegotiation[] {
-  const { teams } = tradeNegotiationTeams(saveId);
+  if (!values.length) return [];
+  const { teams, save } = tradeNegotiationTeams(saveId);
   return values.map((n) => {
-    const expired = n.status === "OPEN" || n.status === "READY" ? n.expiresOn < (getSave(saveId)?.currentDate ?? "") : false;
+    const expired = (n.status === "OPEN" || n.status === "READY") && !liveNegotiation(n, teams, save.currentDate);
     const status = expired ? "EXPIRED" as const : n.status;
     const partner = teams.find((t) => t.id === n.fromTeam);
     return {
@@ -1749,7 +1761,8 @@ function negotiationView(saveId: string, values: TradeNegotiation[]): LabeledTra
 /** List active and recently closed Trade Finder conversations with labels. */
 export function listTradeNegotiations(saveId: string): LabeledTradeNegotiation[] {
   const values = (getPhaseState(saveId).tradeNegotiations as TradeNegotiation[] | undefined) ?? [];
-  return negotiationView(saveId, values).filter((n) => n.status !== "EXPIRED" || n.expiresOn >= (getSave(saveId)?.currentDate ?? ""));
+  const today = getSave(saveId)?.currentDate ?? "";
+  return negotiationView(saveId, values).filter((n) => n.status !== "EXPIRED" || n.expiresOn >= today);
 }
 
 function loadNegotiation(saveId: string, id: string): { save: SaveRow; all: TradeNegotiation[]; item: TradeNegotiation; teams: TradeTeam[]; userTeam: TradeTeam; userShort: string } {
@@ -1757,7 +1770,7 @@ function loadNegotiation(saveId: string, id: string): { save: SaveRow; all: Trad
   const all = (getPhaseState(saveId).tradeNegotiations as TradeNegotiation[] | undefined) ?? [];
   const item = all.find((n) => n.id === id);
   if (!item) throw new EngineError("NO_NEGOTIATION", "交易谈判不存在或已清理");
-  if (item.expiresOn < ctx.save.currentDate && ["OPEN", "READY"].includes(item.status)) {
+  if (["OPEN", "READY"].includes(item.status) && !liveNegotiation(item, ctx.teams, ctx.save.currentDate)) {
     item.status = "EXPIRED";
     persistTradeNegotiations(saveId, all);
     logEvent(saveId, "TRADE", `${item.fromTeam} 撤回谈判报价（已过期）`, { negotiationId: id });
@@ -1856,7 +1869,7 @@ export function acceptTradeNegotiation(saveId: string, negotiationId: string) {
     const traded = new Set([...item.userGives, ...item.aiGives].map((a) => a.id));
     const withdrawn: string[] = [];
     for (const rival of all) {
-      if (rival.id === item.id || !["OPEN", "READY"].includes(rival.status)) continue;
+      if (rival.id === item.id || !liveNegotiation(rival, teams, save.currentDate)) continue;
       if ([...rival.userGives, ...rival.aiGives].some((a) => traded.has(a.id))) {
         rival.status = "EXPIRED";
         withdrawn.push(rival.fromTeam);
@@ -2000,7 +2013,7 @@ export function scoutUpcomingClass(saveId: string) {
     const id = `pros-${season}-${index + 1}`;
     return {
       id, name: p.name, position: p.position, age: p.age, heightCm: p.heightCm, weightKg: p.weightKg,
-      ratings: p.ratings, scouting: generateScoutingReport(`${saveId}:${id}`, save.seed, p.ratings),
+      ratings: p.ratings, scouting: generateScoutingReport(`${saveId}:${id}`, save.seed, p.ratings, p.position),
     };
   });
 }
@@ -2021,7 +2034,7 @@ export function getDraftBoard(saveId: string) {
     heightCm: p.heightCm,
     weightKg: p.weightKg,
     ratings: p.ratings,
-    scouting: generateScoutingReport(p.id, save.seed, p.ratings),
+    scouting: generateScoutingReport(p.id, save.seed, p.ratings, p.position),
     source: p.source,
   }));
 }
@@ -2085,7 +2098,7 @@ export function makeDraftPick(saveId: string, opts: { prospectId?: string; simul
         heightCm: p.heightCm,
         weightKg: p.weightKg,
         ratings: p.ratings,
-        scouting: generateScoutingReport(p.id, save.seed, p.ratings),
+        scouting: generateScoutingReport(p.id, save.seed, p.ratings, p.position),
         draftYear: p.draftYear ?? save.season,
       })) as DraftProspect[];
       for (const a of avail) registerProspectRatings(`${saveId}:${a.id}`, a.ratings as never);
@@ -3141,9 +3154,6 @@ export function startNewSeason(saveId: string) {
       recomputeTeamRoles(tx, saveId, t.id);
     }
 
-    // update AI phases from last season records
-    // (records already reset — compute from standings before reset is skipped for simplicity)
-
     // generate schedule for the new season（prepareDraft 已滚动 label：此处不再 +1）
     const state = loadLeagueState(saveId, { includeGames: false });
     state.season = save.season;
@@ -3178,6 +3188,8 @@ export function startNewSeason(saveId: string) {
     // ids are validated per game in buildRotation and fall back to auto.
     if (prevPs.rotation) carried.rotation = prevPs.rotation;
     if (prevPs.gm && userTeamFullId) {
+      // Grade the opening roster after the draft, signings and cuts, independent of when the GM last visited the market.
+      refreshAiPhases(saveId);
       const team = tx.select().from(teamsT).where(eq(teamsT.id, userTeamFullId)).get();
       if (team) carried.gm = newCareer(team.aiPhase, prevPs.gm as GmCareer);
     }

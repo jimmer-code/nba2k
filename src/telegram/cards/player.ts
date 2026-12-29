@@ -67,7 +67,8 @@ export function renderPlayer(card: PlayerCard) {
   board.text("性格", margin, footY + 50, 35, muted, 102);
   traits.forEach((row, i) => board.text(row, 186, footY + 50 + 46 * i, 37, paper, 500));
   board.text("情绪", 774, footY + 50, 35, muted, 102);
-  board.text(card.morale, edge, footY + 50, 57, mood(card.morale), 132, "right", "display");
+  if (card.morale == null) board.text("待评", edge, footY + 50, 35, muted, 132, "right");
+  else board.text(card.morale, edge, footY + 50, 57, mood(card.morale), 132, "right", "display");
   if (tags.length) {
     const y = footY + traitsHeight;
     board.rect(margin, y, edge - margin, 2, line);

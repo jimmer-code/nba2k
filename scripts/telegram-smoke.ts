@@ -18,6 +18,14 @@ process.env.NBA2K_TELEGRAM_STATE_PATH = path.join(temp, "telegram-state.json");
   game.markUpdateProcessed(10);
   if (game.shouldProcessUpdate(10) || !game.shouldProcessUpdate(11)) throw new Error("Telegram update dedupe state did not persist");
 
+  const { renderCard } = await import("../src/telegram/cards");
+  const team = game.play({ kind: "read", query: "status" }, created);
+  if (!team.card || team.card.kind !== "team") throw new Error("Telegram dashboard missing team card");
+  const image = renderCard(team.card);
+  if (image.readUInt32BE(16) !== 1080 || image.subarray(1, 4).toString() !== "PNG") {
+    throw new Error("Telegram dashboard failed to render an HD PNG");
+  }
+
   const roster = await game.dispatch({ kind: "read", query: "roster" });
   if (!roster.includes("LAL") || roster.split("\n").length < 3) throw new Error("Telegram roster view is empty");
 
@@ -28,7 +36,7 @@ process.env.NBA2K_TELEGRAM_STATE_PATH = path.join(temp, "telegram-state.json");
   const disabled = await game.dispatch({ kind: "god", action: "disable" });
   if (!disabled.includes("上帝模式：关闭")) throw new Error("God mode did not turn off");
 
-  console.log(JSON.stringify({ ok: true, saveId: created.saveId, team: created.team.abbr, dataDir: temp }, null, 2));
+  console.log(JSON.stringify({ ok: true, saveId: created.saveId, team: created.team.abbr, pngBytes: image.length, dataDir: temp }, null, 2));
 })().catch((error) => {
   console.error(error);
   process.exitCode = 1;

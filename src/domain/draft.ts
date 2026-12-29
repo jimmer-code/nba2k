@@ -67,14 +67,31 @@ const STRENGTH_POOL: Record<string, string[]> = {
   highPlay: ["视野开阔", "挡拆决策成熟", "控场节奏好"],
   highFin: ["篮下终结手感柔和", "攻框冲击力强", "转换进攻威胁大"],
   highReb: ["篮板嗅觉敏锐", "卡位扎实", "二次进攻积极"],
-  highDef: ["横移出色", "护筐威慑力大", "防守判断准确"],
   low3: ["外线投射仍需打磨", "三分稳定性不足"],
   lowPlay: ["组织能力有限", "决策偶尔犹豫"],
   lowDef: ["防守端容易失位", "对抗后防守下滑"],
-  young: ["身体条件出色", "上限取决于技能打磨"],
 };
 
-const COMPARISONS = ["技术型前锋", "传统护筐中锋", "双能卫", "3D侧翼", "组织前锋", "得分第一后卫", "蓝领内线"];
+function prospectComparison(position: string | undefined, r: DraftProspect["ratings"]) {
+  const { playmaking, perimeterD, threePoint, finishing, interiorD, rebounding } = r;
+  if (position === "PG" || position === "SG") {
+    if (playmaking >= Math.max(threePoint, finishing, perimeterD)) return "组织型后卫";
+    if (perimeterD >= Math.max(threePoint, finishing)) return "领防型后卫";
+    return threePoint >= finishing ? "投射型后卫" : "突破型后卫";
+  }
+  if (position === "C" || position === "PF") {
+    if (threePoint >= 65 && threePoint >= interiorD) return "空间型内线";
+    if (rebounding > Math.max(interiorD, finishing)) return "篮板型内线";
+    return interiorD >= finishing ? "护筐型内线" : "终结型内线";
+  }
+  if (position === "SF") {
+    if (playmaking >= Math.max(threePoint, finishing, perimeterD)) return "组织前锋";
+    if (threePoint >= 65 && perimeterD >= 65) return "3D 侧翼";
+    if (perimeterD > Math.max(threePoint, finishing)) return "防守型侧翼";
+    return threePoint >= finishing ? "投射型前锋" : "突破型前锋";
+  }
+  return "位置待评";
+}
 
 /** Deterministic scouting report from ratings + seed.
  *
@@ -82,8 +99,8 @@ const COMPARISONS = ["技术型前锋", "传统护筐中锋", "双能卫", "3D�
  * not persisted save state. A freshly started process must show the same report
  * as the process that generated the draft class.
  */
-export function generateScoutingReport(prospectId: string, seed: number, ratings?: DraftProspect["ratings"]): ScoutingReport {
-  const rng = rngFor(seed, `scout:${prospectId}`);
+export function generateScoutingReport(prospectId: string, seed: number, ratings?: DraftProspect["ratings"], position?: string): ScoutingReport {
+  const rng = rngFor(seed, `scout:${prospectId.split(":").at(-1)}`);
   const r = ratings ?? prospectRatingsCache.get(prospectId);
   const strengths: string[] = [];
   const weaknesses: string[] = [];
@@ -92,16 +109,21 @@ export function generateScoutingReport(prospectId: string, seed: number, ratings
     if (r.playmaking >= 65) strengths.push(...rng.shuffle(STRENGTH_POOL.highPlay).slice(0, 2));
     if (r.finishing >= 65) strengths.push(...rng.shuffle(STRENGTH_POOL.highFin).slice(0, 1));
     if (r.rebounding >= 65) strengths.push(...rng.shuffle(STRENGTH_POOL.highReb).slice(0, 1));
-    if (r.perimeterD >= 65 || r.interiorD >= 65) strengths.push(...rng.shuffle(STRENGTH_POOL.highDef).slice(0, 1));
+    if (r.perimeterD >= 65) strengths.push("外线防守扎实");
+    if (r.interiorD >= 65) strengths.push("护筐威慑力大");
     if (r.threePoint < 50) weaknesses.push(...rng.shuffle(STRENGTH_POOL.low3).slice(0, 1));
     if (r.playmaking < 50) weaknesses.push(...rng.shuffle(STRENGTH_POOL.lowPlay).slice(0, 1));
     if (r.perimeterD < 50 && r.interiorD < 50) weaknesses.push(...rng.shuffle(STRENGTH_POOL.lowDef).slice(0, 1));
   }
-  if (strengths.length === 0) strengths.push(...rng.shuffle(STRENGTH_POOL.young).slice(0, 2));
+  if (r && strengths.length === 0) {
+    const skills = { 三分: r.threePoint, 组织: r.playmaking, 终结: r.finishing, 篮板: r.rebounding, 外防: r.perimeterD, 内防: r.interiorD };
+    const [skill, score] = Object.entries(skills).sort((a, b) => b[1] - a[1])[0];
+    strengths.push(`${skill}是目前最好的单项（${score}）`);
+  }
   return {
     strengths,
     weaknesses,
-    comparison: rng.pick(COMPARISONS),
+    comparison: r ? prospectComparison(position, r) : "待考察",
     floor: r?.potentialLow ?? 40,
     ceiling: r?.potentialHigh ?? 75,
     expectedPeak: r?.potential ?? null,

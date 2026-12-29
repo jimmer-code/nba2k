@@ -6,6 +6,10 @@ it("scouts the same class before June, stops at a second-round pick and conveys 
   const board = gm.scoutUpcomingClass(saveId);
   expect(board).toHaveLength(60);
   expect(board[0]).not.toHaveProperty("development");
+  for (const p of board) {
+    const template = p.position === "C" || p.position === "PF" ? /内线$/ : p.position === "SF" ? /前锋|侧翼/ : /后卫$/;
+    expect(p.scouting.comparison).toMatch(template);
+  }
   gm.advanceSim(saveId, "SEASON");
   expect(gm.scoutUpcomingClass(saveId)[0]).toMatchObject(board[0]);
   const order = gm.getDraftOrder(saveId);
