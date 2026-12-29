@@ -6,7 +6,7 @@
 
 import { rngFor, PRNG } from "../rng";
 import { assignStarters } from "../positions";
-import type { BoxPlayerLine, BoxScoreJson, Position } from "../types";
+import type { BoxPlayerLine, BoxScoreJson, GmTactics, Position } from "../types";
 
 export const GAME_SIM_VERSION = "GAME-SIM v2.1";
 
@@ -44,6 +44,7 @@ export interface SimTeam {
   name: string;
   players: SimPlayer[];
   config?: RotationConfig | null;
+  tactics?: GmTactics;
   /** 0-100 roster chemistry (fit, continuity, mood) — nudges team efficiency. */
   chemistry?: number;
   /** -1..1 weekly form drift — correlated cross-game noise so wins aren't
@@ -152,6 +153,9 @@ export function buildRotation(team: SimTeam, rng: PRNG, opts: BuildRotationOpts 
     if (!isStarter && (p.role === "STAR" || p.ratings.overall >= 84)) base = Math.max(base, 28);
     // Playoff rotations tighten: more for the top, less for the deep bench.
     if (playoff) base = isStarter ? base + 1.5 : bi === 0 ? base + 1 : base * 0.75;
+    // Only redistribute automatic minutes. Explicit minute targets own their budget.
+    if (team.tactics?.rotation === "tight" && !isStarter && bi !== 0) base *= 0.5;
+    if (team.tactics?.rotation === "deep" && !isStarter) base = Math.max(base, (bi ?? 0) < 6 ? 14 : 4);
     // Fatigue = load management: starters lose minutes faster than bench
     // players, so a tired team spreads the load (and gets worse). Stars carry
     // their minutes deeper into fatigue than ordinary starters do.
@@ -377,7 +381,8 @@ export function simulateGame(
 
   // Pace: possessions per team per 48 min (NBA-like ≈ 100). Both teams' styles
   // meet in the middle; back-to-backs slow down; better offenses push a bit.
-  const pace48 = clamp(102.5 + (hOff + aOff - hDef - aDef) * 0.06 + rng.float(-2.5, 2.5) - (opts.backToBackHome ? 1.2 : 0) - (opts.backToBackAway ? 1.2 : 0), 90, 110);
+  const tempo = (team: SimTeam) => ({ fast: 5, slow: -5, balanced: 0 })[team.tactics?.pace ?? "balanced"];
+  const pace48 = clamp(102.5 + tempo(home) + tempo(away) + (hOff + aOff - hDef - aDef) * 0.06 + rng.float(-2.5, 2.5) - (opts.backToBackHome ? 1.2 : 0) - (opts.backToBackAway ? 1.2 : 0), 90, 110);
   const possessionSeconds = (periodSeconds: number, periodPossessions: number) => periodSeconds / Math.max(1, periodPossessions);
 
   const hca = opts.neutral ? 0 : opts.playoff ? 1.25 : 1; // multiplier on small probability shifts
@@ -439,6 +444,16 @@ export function simulateGame(
     return pool[rng.weightedIndex(pool.map((s) => Math.max(1, (s.player.ratings.rebounding - 22) * (REB_POS_BIAS[s.player.position] ?? 1))))] ?? side.slots[0];
   };
 
+  const clutch: NonNullable<BoxScoreJson["clutch"]> = [];
+  let period = "";
+  const recordPlay = (line: BoxPlayerLine, action: string, close: boolean) => {
+    if (!period) return;
+    clutch.push({
+      period, name: line.name, teamId: line.teamId, action,
+      homeScore: H.score, awayScore: A.score, close,
+    });
+  };
+
   /** One offensive possession for `off` against `def`. Returns oreb extends? */
   const possession = (off: SideState, def: SideState, ctx: { clutch: boolean; garbage: boolean; period: "REG" | "OT"; homeIsOff: boolean }) => {
     const shooterSlot = ballHandler(off, ctx.clutch, off.score - def.score);
@@ -475,6 +490,7 @@ export function simulateGame(
       lineOf(def, fouler);
       foulerSlotFoul(def, fouler, ctx);
       line.fta += isThree ? 3 : 2;
+      const before = line.ftm;
       for (let i = 0; i < (isThree ? 3 : 2); i++) {
         if (rng.chance(clamp(r.freeThrow / 100 + (ctx.homeIsOff ? 0.01 : 0), 0.45, 0.97))) {
           line.ftm++;
@@ -482,6 +498,7 @@ export function simulateGame(
           off.score++;
         }
       }
+      if (line.ftm > before) recordPlay(line, `罚中 ${line.ftm - before} 球`, ctx.clutch);
       return false;
     }
 
@@ -503,6 +520,10 @@ export function simulateGame(
       const skillSwing = clamp((finish - defQ) * 0.005 + edge * 0.0032, -0.05, 0.055);
       makeP = clamp(0.505 + skillSwing + 0.007 * hcaOff - (1 - tire(shooterSlot)) * 0.03 - (1 - shooter.stamina) * 0.09, 0.36, 0.70);
     }
+    // Protect one area by conceding space in the other.
+    const scheme = def.team.tactics?.defense;
+    if (scheme === "paint") makeP += isThree ? 0.025 : -0.025;
+    if (scheme === "perimeter") makeP += isThree ? -0.025 : 0.025;
     makeP += rng.gauss(0, 0.012);
 
     if (rng.chance(makeP)) {
@@ -510,6 +531,7 @@ export function simulateGame(
       line.pts += isThree ? 3 : 2;
       if (isThree) line.tpm++;
       off.score += isThree ? 3 : 2;
+      if (period) recordPlay(line, isThree ? "三分命中" : "两分命中", ctx.clutch);
       // Assist: ball-movement chance shaped by team playmaking, credited mostly
       // to the real creators — squared weight so the Jokic/Luka types rack up
       // assists instead of spreading them evenly across the floor.
@@ -562,6 +584,7 @@ export function simulateGame(
       if (!shooter) return;
       const line = lineOf(off, shooter.player);
       line.fta += 2;
+      const before = line.ftm;
       for (let i = 0; i < 2; i++) {
         if (rng.chance(clamp(shooter.player.ratings.freeThrow / 100, 0.45, 0.97))) {
           line.ftm++;
@@ -569,6 +592,7 @@ export function simulateGame(
           off.score++;
         }
       }
+      if (line.ftm > before) recordPlay(line, `罚中 ${line.ftm - before} 球`, ctx.clutch);
     }
   };
 
@@ -638,12 +662,16 @@ export function simulateGame(
     return H.score - A.score;
   };
 
-  for (let q = 0; q < 4; q++) playPeriod(QUARTER_SECONDS, false, q === 3);
+  for (let q = 0; q < 4; q++) {
+    if (opts.playoff && q === 3) period = "第四节";
+    playPeriod(QUARTER_SECONDS, false, q === 3);
+  }
 
   // Overtime: loop until a winner (ties are practically impossible; cap for safety).
   let ot = 0;
   while (H.score === A.score && ot < 8) {
     ot++;
+    if (opts.playoff) period = `加时第 ${ot} 节`;
     playPeriod(OT_SECONDS, true, true);
   }
   if (H.score === A.score) {
@@ -654,6 +682,7 @@ export function simulateGame(
       lineOf(H, hero.player).ftm++;
       lineOf(H, hero.player).pts++;
       H.score++;
+      recordPlay(lineOf(H, hero.player), "罚中 1 球", true);
     }
   }
 
@@ -718,6 +747,7 @@ export function simulateGame(
       away: awayLines,
       homeTotals: { pts: H.score, reb: sum(homeLines, "reb"), ast: sum(homeLines, "ast") },
       awayTotals: { pts: A.score, reb: sum(awayLines, "reb"), ast: sum(awayLines, "ast") },
+      ...(clutch.length ? { clutch } : {}),
       notes,
     },
     notes,

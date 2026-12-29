@@ -143,6 +143,22 @@ export interface BoxScoreJson {
   homeTotals: { pts: number; reb: number; ast: number };
   awayTotals: { pts: number; reb: number; ast: number };
   notes: string[]; // engine-generated explanations
+  /** Actual scoring plays from the fourth quarter and overtime of playoff games. */
+  clutch?: {
+    period: string;
+    name: string;
+    teamId: string;
+    action: string;
+    homeScore: number;
+    awayScore: number;
+    close: boolean;
+  }[];
+}
+
+export interface GmTactics {
+  pace: "balanced" | "fast" | "slow";
+  defense: "balanced" | "paint" | "perimeter";
+  rotation: "balanced" | "tight" | "deep";
 }
 
 export interface TeamTotalsStats {

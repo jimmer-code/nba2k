@@ -27,7 +27,10 @@ import { generateDemoLeague, DEMO_PROVIDER, DEMO_LICENSE, demoSource } from "@/d
 import { loadRealPayload } from "@/data/real";
 import { importData } from "./import";
 import { RATING_VERSION } from "@/domain/ratings";
-import { createSchedule, advanceDay, applyDevelopment, applyMonthlyMorale, isoAddDays, seasonScore, type LeagueState, type LeaguePlayer, type LeagueTeam, type LeagueGame } from "@/domain/sim/season";
+import { createSchedule, advanceDay, applyDevelopment, applyMonthlyMorale, isoAddDays, type LeagueState, type LeaguePlayer, type LeagueTeam, type LeagueGame } from "@/domain/sim/season";
+import { afterGmDay, beforePlayoffs, goals, newCareer, tacticsText, validTactics, type GmCareer } from "@/domain/gm";
+import { clutchRecap, leagueNews, seasonReview } from "@/domain/gmSeason";
+import { applyChoice, careerFor, careerView, recordAwards, saveCareer } from "./mygm";
 import { CBA, CBA_VERSION, capSnapshot, round2, maxContractValue, contractEndSeason, salaryForSeason, seasonMoney } from "@/domain/salary";
 import { validateTrade, generateTradeOffers, TRADE_RULES_VERSION, aiEvaluateTrade, needPremium, playerValue, type TradeTeam, type TradePlayer, type TradePick, type OfferAssetRef } from "@/domain/trade";
 import { computeChemistry, CHEMISTRY_VERSION } from "@/domain/chemistry";
@@ -35,7 +38,9 @@ import { runLottery, aiDraftPick, prospectRookieContract, generateScoutingReport
 import { hashSeed, rngFor } from "@/domain/rng";
 import { canAfford, evaluateOffer, aiCompetitionLevel, suggestedContract, askingSalaryFor, isRestrictedFa, extensionTerms } from "@/domain/freeagency";
 import { classifyTeamPhase, classifyTeamProfile } from "@/domain/aiGm";
-import type { DraftClassOverride, PlayerRatings, SeasonPhase, TradeParty, DevelopmentState } from "@/domain/types";
+import type { DraftClassOverride, GmTactics, PlayerRatings, SeasonPhase, TradeParty, DevelopmentState } from "@/domain/types";
+
+export type { GmTactics } from "@/domain/types";
 
 const now = () => new Date().toISOString();
 const uuid = () => globalThis.crypto.randomUUID();
@@ -376,7 +381,9 @@ export function deleteSave(saveId: string) {
 
 function regularSeasonRecords(saveId: string, season: number) {
   const db = getDb();
-  const rows = db.select().from(gamesT).where(and(eq(gamesT.saveId, saveId), eq(gamesT.season, season), eq(gamesT.type, "REGULAR"), eq(gamesT.status, "FINAL"))).all();
+  const rows = db.select({
+    homeTeamId: gamesT.homeTeamId, awayTeamId: gamesT.awayTeamId, homeScore: gamesT.homeScore, awayScore: gamesT.awayScore,
+  }).from(gamesT).where(and(eq(gamesT.saveId, saveId), eq(gamesT.season, season), eq(gamesT.type, "REGULAR"), eq(gamesT.status, "FINAL"))).all();
   const records = new Map<string, { wins: number; losses: number }>();
   const bump = (teamId: string, wins: number, losses: number) => {
     const current = records.get(teamId) ?? { wins: 0, losses: 0 };
@@ -425,6 +432,8 @@ export function loadLeagueState(saveId: string, opts: { includeGames?: boolean }
     secondPosition: p.secondPosition,
     age: p.age,
     yearsPro: p.yearsPro,
+    draftRound: p.draftRound,
+    draftPick: p.draftPick,
     tenure: p.tenure,
     lastTeamId: p.lastTeamId ? strip(p.lastTeamId) : null,
     ratings: {
@@ -470,6 +479,8 @@ export function loadLeagueState(saveId: string, opts: { includeGames?: boolean }
     box: g.box,
   }));
 
+  const gm = save.phaseState?.gm as GmCareer | undefined;
+  const user = save.phaseState?.userTeamId;
   return {
     saveId,
     seed: save.seed,
@@ -481,6 +492,7 @@ export function loadLeagueState(saveId: string, opts: { includeGames?: boolean }
     games,
     playoffs: ((save.phaseState as Record<string, unknown> | null)?.playoffs as LeagueState["playoffs"]) ?? null,
     rotation: ((save.phaseState as Record<string, unknown> | null)?.rotation as LeagueState["rotation"]) ?? {},
+    tactics: gm && typeof user === "string" ? { [strip(user)]: gm.tactics } : undefined,
     // Injury generation is opt-in. Preserve an explicit false for saves where
     // the manager re-enabled injuries, while old saves without the key inherit
     // the new default of no injuries.
@@ -554,7 +566,7 @@ export function persistState(state: LeagueState, extra?: { phaseState?: Record<s
         homeScore: g.homeScore,
         awayScore: g.awayScore,
         status: g.status,
-        box: (g.box ?? null) as never,
+        box: g.box ?? null,
         round: g.round ?? null,
         seriesId: g.seriesId ?? null,
         gameNo: g.gameNo ?? null,
@@ -618,6 +630,7 @@ export interface AdvanceResult {
   /** NEXT_GAME 专属：用户球队比赛摘要（结果 → 伤病 → 事件 → 原因的展示顺序在 UI 层） */
   userGames?: UserGameSummary[];
   fatigueChanges?: { name: string; from: number; to: number }[];
+  clutch?: string[];
 }
 
 const shortId = (full: string) => full.split(":").slice(1).join(":");
@@ -648,13 +661,76 @@ function recomputeTeamRoles(q: Pick<ReturnType<typeof getDb>, "select" | "update
   });
 }
 
-export function advanceSim(saveId: string, mode: AdvanceMode, marketDiag?: Record<string, number>): AdvanceResult {
+function gmSave(saveId: string) {
   const save = getSave(saveId);
   if (!save) throw new EngineError("NO_SAVE", "存档不存在");
-  if (save.phase === "DRAFT" || save.phase === "FREE_AGENCY") {
-    // Draft & FA need explicit user actions; advancing days is allowed but minimal.
-  }
+  return save;
+}
 
+export function getGmState(saveId: string) {
+  const { career, teamId } = careerFor(gmSave(saveId));
+  return careerView(saveId, career, getChemistry(saveId, teamId).overall);
+}
+
+export type GmState = ReturnType<typeof getGmState>;
+
+/** Only explicit new-career creation opts into injuries. Reading or advancing an older save preserves its settings. */
+export function startGmCareer(saveId: string) {
+  getDb().transaction(() => {
+    const save = gmSave(saveId);
+    if (save.phaseState?.gm) return;
+    const { career } = careerFor(save);
+    saveCareer(saveId, career, true);
+    logEvent(saveId, "GM", `总经理上任 · ${goals[career.goal]}`);
+  });
+}
+
+export function setGmTactics(saveId: string, tactics: GmTactics): void {
+  if (!validTactics(tactics)) throw new EngineError("TACTICS", "请检查比赛节奏、防守策略和轮换深度");
+  getDb().transaction(() => {
+    const { career } = careerFor(gmSave(saveId));
+    career.tactics = { pace: tactics.pace, defense: tactics.defense, rotation: tactics.rotation };
+    saveCareer(saveId, career);
+    logEvent(saveId, "GM", `战术调整 · ${tacticsText(tactics)}`);
+  });
+}
+
+export function resolveGmDecision(saveId: string, decisionId: string, choiceId: string): string {
+  return getDb().transaction(() => {
+    const save = gmSave(saveId);
+    const { career, teamId } = careerFor(save);
+    const message = applyChoice(save, career, teamId, decisionId, choiceId, extendContract);
+    if (!message) return "这项决定已过期或选项无效，请查看当前待办。";
+    logEvent(saveId, "GM", message, { decisionId, choiceId });
+    return message;
+  });
+}
+
+function emptyAdvance(): AdvanceResult {
+  return { days: 0, gamesPlayed: 0, results: [], injuries: [], phaseChanged: null, champion: null, notes: [], awards: [], userGames: [], fatigueChanges: [] };
+}
+
+export function advanceGm(saveId: string, mode: AdvanceMode): AdvanceResult {
+  return getDb().transaction(() => {
+    const save = gmSave(saveId);
+    const { career, teamId } = careerFor(save);
+    if (!career.pending && save.phase === "PLAYOFFS" && !career.seen.includes("playoffs")) {
+      beforePlayoffs(career, loadLeagueState(saveId), teamId);
+      if (career.pending) {
+        saveCareer(saveId, career);
+        logEvent(saveId, "GM", "季后赛首轮开始前，教练组等待你的决定");
+      }
+    }
+    if (career.pending) return { ...emptyAdvance(), notes: [`请先处理「${career.pending.title}」`] };
+    return runSimulation(saveId, mode, undefined, career);
+  });
+}
+
+export function advanceSim(saveId: string, mode: AdvanceMode, marketDiag?: Record<string, number>): AdvanceResult {
+  return runSimulation(saveId, mode, marketDiag);
+}
+
+function runSimulation(saveId: string, mode: AdvanceMode, marketDiag?: Record<string, number>, gm?: GmCareer): AdvanceResult {
   const db = getDb();
   let state = loadLeagueState(saveId);
   const phaseState = getPhaseState(saveId);
@@ -662,7 +738,7 @@ export function advanceSim(saveId: string, mode: AdvanceMode, marketDiag?: Recor
   const maxDays =
     mode === "NEXT_GAME" ? 10 : mode === "DAY" ? 1 : mode === "WEEK" ? 7 : mode === "MONTH" ? 30 : mode === "REGULAR_SEASON" ? 240 : mode === "PLAYOFFS" ? 120 : mode === "PLAYOFF_ROUND" ? 45 : 420;
 
-  const result: AdvanceResult = { days: 0, gamesPlayed: 0, results: [], injuries: [], phaseChanged: null, champion: null, notes: [], awards: [], userGames: [], fatigueChanges: [] };
+  const result = emptyAdvance();
   const startPhase = state.phase;
 
   // PLAYOFF_ROUND: sim until the earliest unfinished round completes (next
@@ -740,6 +816,7 @@ export function advanceSim(saveId: string, mode: AdvanceMode, marketDiag?: Recor
     result.injuries.push(...report.injuries);
     result.notes.push(...report.notes);
     playedGameIds.push(...report.results.map((r) => r.gameId));
+    if (gm && userTeamId) afterGmDay(gm, state, userTeamId, report, result.days === stepDays);
     if (state.phase === "FREE_AGENCY") {
       // The market churns while the GM deliberates — flush today's state,
       // run a day of AI signings, reload so signings stick.
@@ -776,12 +853,18 @@ export function advanceSim(saveId: string, mode: AdvanceMode, marketDiag?: Recor
         break;
       }
     }
+    if (gm && (gm.pending || state.phase !== startPhase)) break;
     if (mode === "NEXT_GAME" && userTeamId) {
       const userPlayed = report.results.some((r) => {
         const g = state.games.find((x) => x.id === r.gameId);
         return g && (g.homeTeamId === userTeamId || g.awayTeamId === userTeamId);
       });
       if (userPlayed) break;
+      // After elimination follow one playoff slate at a time.
+      if (gm && report.gamesPlayed && state.phase === "PLAYOFFS") {
+        const latest = state.playoffs?.series.findLast((s) => s.aTeamId === userTeamId || s.bTeamId === userTeamId);
+        if (!latest || (latest.done && latest.winnerId !== userTeamId)) break;
+      }
     }
   }
   if (deadlineCapped && !deadlineDone && state.phase === "REGULAR_SEASON" && state.currentDate === deadlineDate) {
@@ -806,7 +889,7 @@ export function advanceSim(saveId: string, mode: AdvanceMode, marketDiag?: Recor
       const g = state.games.find((x) => x.id === gid);
       if (!g || g.status !== "FINAL" || (g.homeTeamId !== userTeamId && g.awayTeamId !== userTeamId)) continue;
       const home = g.homeTeamId === userTeamId;
-      const box = g.box as { home?: { name: string; teamId: string; pts: number; reb: number; ast: number; mp: number }[]; away?: { name: string; teamId: string; pts: number; reb: number; ast: number; mp: number }[]; notes?: string[] } | null;
+      const box = g.box;
       const myScore = (home ? g.homeScore : g.awayScore) ?? 0;
       const oppScore = (home ? g.awayScore : g.homeScore) ?? 0;
       const allLines = [...(box?.home ?? []), ...(box?.away ?? [])];
@@ -842,8 +925,23 @@ export function advanceSim(saveId: string, mode: AdvanceMode, marketDiag?: Recor
   const champion = enteringOffseason ? findChampion(state) : null;
   result.champion = champion;
 
+  if (state.playoffs && playedGameIds.length) {
+    const played = new Set(playedGameIds);
+    const recap = clutchRecap(state, state.games.filter((g) => played.has(g.id)), userTeamId);
+    if (recap.length) result.clutch = recap;
+  }
+  if (gm && userTeamId && (startPhase === "REGULAR_SEASON" || startPhase === "PLAYOFFS")) {
+    gm.news = leagueNews(state, userTeamId, result.injuries);
+    if (gm.pending) result.notes.push(`待决定 · ${gm.pending.title}`);
+  }
+
   if (enteringOffseason) {
-    result.awards = recordAwards(state, champion);
+    const review = gm && userTeamId ? seasonReview(gm, state, userTeamId) : undefined;
+    if (gm && review) {
+      gm.news.unshift(review);
+      result.notes.push(review);
+    }
+    result.awards = recordAwards(state, champion, userTeamId, review);
     prepareDraft(state, result);
   }
 
@@ -868,7 +966,7 @@ export function advanceSim(saveId: string, mode: AdvanceMode, marketDiag?: Recor
       .run();
   }
 
-  persistState(state);
+  persistState(state, gm ? { phaseState: { gm } } : undefined);
   logEvent(saveId, "SIM", `推进 ${result.days} 天，进行 ${result.gamesPlayed} 场比赛（${startPhase} → ${state.phase}）`, { results: result.results.slice(0, 20), injuries: result.injuries, champion });
   return result;
 }
@@ -882,38 +980,6 @@ function findChampion(state: LeagueState): string | null {
     tally.set(winner, (tally.get(winner) ?? 0) + 1);
   }
   return [...tally.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? null;
-}
-
-function recordAwards(state: LeagueState, champion: string | null): AdvanceResult["awards"] {
-  const db = getDb();
-  const out: AdvanceResult["awards"] = [];
-  db.transaction((tx) => {
-    if (champion) {
-      const t = state.teams.find((x) => x.id === champion);
-      tx.insert(awardsT).values({ id: uuid(), saveId: state.saveId, season: state.season, type: "CHAMPION", teamId: `${state.saveId}:${champion}`, playerId: null, detail: t ? `${t.city} ${t.name}` : null }).run();
-      out.push({ type: "CHAMPION", player: null, team: t ? `${t.city} ${t.name}` : null });
-    }
-    const qualified = state.players.filter((p) => p.seasonStats[0] && p.seasonStats[0].g >= 40 && p.teamId);
-    const best = (fn: (p: LeaguePlayer) => number) => [...qualified].sort((x, y) => fn(y) - fn(x))[0];
-    const mvp = best((p) => seasonScore(p) * (state.teams.find((t) => t.id === p.teamId)?.wins ?? 30) / 82);
-    if (mvp) {
-      tx.insert(awardsT).values({ id: uuid(), saveId: state.saveId, season: state.season, type: "MVP", playerId: `${state.saveId}:${mvp.id}`, teamId: mvp.teamId ? `${state.saveId}:${mvp.teamId}` : null, detail: `赛季评分 ${seasonScore(mvp).toFixed(1)}` }).run();
-      out.push({ type: "MVP", player: mvp.name, team: null });
-    }
-    const dpoy = best((p) => (p.seasonStats[0].blk / p.seasonStats[0].g) * 2 + (p.seasonStats[0].stl / p.seasonStats[0].g) * 1.5 + p.ratings.interiorD * 0.1 + p.ratings.perimeterD * 0.1);
-    if (dpoy) {
-      tx.insert(awardsT).values({ id: uuid(), saveId: state.saveId, season: state.season, type: "DPOY", playerId: `${state.saveId}:${dpoy.id}`, teamId: dpoy.teamId ? `${state.saveId}:${dpoy.teamId}` : null, detail: null }).run();
-      out.push({ type: "DPOY", player: dpoy.name, team: null });
-    }
-    // ROY is strictly a first-season award: yearsPro is incremented in
-    // applyDevelopment which runs after this, so true rookies show 0 here.
-    const roy = best((p) => (p.yearsPro === 0 && p.ratings.overall >= 70 ? seasonScore(p) : -1));
-    if (roy && roy.yearsPro === 0) {
-      tx.insert(awardsT).values({ id: uuid(), saveId: state.saveId, season: state.season, type: "ROY", playerId: `${state.saveId}:${roy.id}`, teamId: roy.teamId ? `${state.saveId}:${roy.teamId}` : null, detail: null }).run();
-      out.push({ type: "ROY", player: roy.name, team: null });
-    }
-  });
-  return out;
 }
 
 /** Roll into the draft: development, contracts, awards already handled. */
@@ -3059,6 +3125,10 @@ export function startNewSeason(saveId: string) {
     // The manager's rotation is multi-season intent — keep it. Stale starter
     // ids are validated per game in buildRotation and fall back to auto.
     if (prevPs.rotation) carried.rotation = prevPs.rotation;
+    if (prevPs.gm && userTeamFullId) {
+      const team = tx.select().from(teamsT).where(eq(teamsT.id, userTeamFullId)).get();
+      if (team) carried.gm = newCareer(team.aiPhase, prevPs.gm as GmCareer);
+    }
     // League-wide toggle set via tools/console — same multi-season intent.
     if (typeof prevPs.injuriesDisabled === "boolean") carried.injuriesDisabled = prevPs.injuriesDisabled;
     if (prevPs.draftClassTiers) carried.draftClassTiers = prevPs.draftClassTiers;

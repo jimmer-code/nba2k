@@ -13,6 +13,11 @@ export type GameService = {
   getSave: typeof engine.getSave;
   deleteSave: typeof engine.deleteSave;
   advanceSim: typeof engine.advanceSim;
+  getGmState: typeof engine.getGmState;
+  startGmCareer: typeof engine.startGmCareer;
+  advanceGm: typeof engine.advanceGm;
+  resolveGmDecision: typeof engine.resolveGmDecision;
+  setGmTactics: typeof engine.setGmTactics;
   getPhaseState: typeof engine.getPhaseState;
   getEvents: typeof engine.getEvents;
   validateTradeOnServer: typeof engine.validateTradeOnServer;
@@ -57,6 +62,11 @@ export function createGameService(): GameService {
     getSave: engine.getSave,
     deleteSave: engine.deleteSave,
     advanceSim: engine.advanceSim,
+    getGmState: engine.getGmState,
+    startGmCareer: engine.startGmCareer,
+    advanceGm: engine.advanceGm,
+    resolveGmDecision: engine.resolveGmDecision,
+    setGmTactics: engine.setGmTactics,
     getPhaseState: engine.getPhaseState,
     getEvents: engine.getEvents,
     validateTradeOnServer: engine.validateTradeOnServer,
