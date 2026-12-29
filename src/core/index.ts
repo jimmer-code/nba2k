@@ -30,6 +30,18 @@ export type GameService = {
   executeTrade: typeof engine.executeTrade;
   listInboundOffers: typeof engine.listInboundOffers;
   respondInboundOffer: typeof engine.respondInboundOffer;
+  getScoutingBoard: typeof engine.getScoutingBoard;
+  scoutProspect: typeof engine.scoutProspect;
+  getDraftPackages: typeof engine.getDraftPackages;
+  acceptDraftPackage: typeof engine.acceptDraftPackage;
+  getRingOfHonor: typeof engine.getRingOfHonor;
+  honorPlayer: typeof engine.honorPlayer;
+  getCoaching: typeof engine.getCoaching;
+  setGmScheme: typeof engine.setGmScheme;
+  setPlayerLoad: typeof engine.setPlayerLoad;
+  getFaMarket: typeof engine.getFaMarket;
+  openFaBid: typeof engine.openFaBid;
+  respondFaBid: typeof engine.respondFaBid;
   scoutUpcomingClass: typeof engine.scoutUpcomingClass;
   getDraftBoard: typeof engine.getDraftBoard;
   getDraftOrder: typeof engine.getDraftOrder;
@@ -80,6 +92,18 @@ export function createGameService(): GameService {
     executeTrade: engine.executeTrade,
     listInboundOffers: engine.listInboundOffers,
     respondInboundOffer: engine.respondInboundOffer,
+    getScoutingBoard: engine.getScoutingBoard,
+    scoutProspect: engine.scoutProspect,
+    getDraftPackages: engine.getDraftPackages,
+    acceptDraftPackage: engine.acceptDraftPackage,
+    getRingOfHonor: engine.getRingOfHonor,
+    honorPlayer: engine.honorPlayer,
+    getCoaching: engine.getCoaching,
+    setGmScheme: engine.setGmScheme,
+    setPlayerLoad: engine.setPlayerLoad,
+    getFaMarket: engine.getFaMarket,
+    openFaBid: engine.openFaBid,
+    respondFaBid: engine.respondFaBid,
     scoutUpcomingClass: engine.scoutUpcomingClass,
     getDraftBoard: engine.getDraftBoard,
     getDraftOrder: engine.getDraftOrder,

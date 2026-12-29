@@ -2,6 +2,7 @@ import { renderBracket } from "./bracket";
 import { renderClutch } from "./clutch";
 import { renderDecision } from "./decision";
 import { renderDynasty } from "./dynasty";
+import { renderFreeAgency, renderHonor, renderRotation } from "./front-office";
 import { renderLottery } from "./lottery";
 import { renderPlayer } from "./player";
 import { renderTeam } from "./team";
@@ -12,6 +13,9 @@ export type { BroadcastCard } from "./types";
 
 function draw(card: BroadcastCard) {
   switch (card.kind) {
+    case "free_agency": return renderFreeAgency(card);
+    case "rotation_chemistry": return renderRotation(card);
+    case "ring_of_honor": return renderHonor(card);
     case "team": return renderTeam(card);
     case "decision": return renderDecision(card);
     case "player": return renderPlayer(card);

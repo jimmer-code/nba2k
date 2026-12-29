@@ -17,6 +17,14 @@ describe("Telegram assistant", () => {
     for (const file of [keyFile, path.join(temp, "missing")]) {
       const assistant = new TelegramAssistant({ keyFile: file, fetchImpl: request });
       const parse = (text: string) => assistant.interpret(text, s);
+      expect(await parse("让库里背靠背轮休")).toEqual({ kind: "load", player: "库里", mode: "manage" });
+      expect(await parse("切到五小跑轰")).toEqual({ kind: "scheme", scheme: "seven" });
+      expect(await parse("查薪资空间")).toEqual({ kind: "read", query: "cap" });
+      expect(await parse("签下库里")).toEqual({ kind: "sign", mode: "execute", player: "库里" });
+      expect(await parse("加价")).toEqual({ kind: "bid", action: "raise" });
+      expect(await parse("给球员选项")).toEqual({ kind: "bid", action: "option" });
+      expect(await parse("承诺战术核心")).toEqual({ kind: "bid", action: "core" });
+      expect(await parse("退出竞价")).toEqual({ kind: "bid", action: "withdraw" });
       expect(await parse("我想摆烂")).toEqual({ kind: "plan", goal: "REBUILD" });
       expect(await parse("看王朝荣誉")).toEqual({ kind: "read", query: "history" });
       expect(await parse("看刚才那场数据")).toEqual({ kind: "recap" });

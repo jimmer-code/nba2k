@@ -1,4 +1,4 @@
-import type { TelegramPick, TelegramPlayer } from "./game";
+import type { TelegramPick } from "./game";
 
 export const TEAM_NAMES: Record<string, string> = {
   ATL: "老鹰", BOS: "凯尔特人", BKN: "篮网", CHA: "黄蜂", CHI: "公牛", CLE: "骑士", DAL: "独行侠",
@@ -13,14 +13,14 @@ export const norm = (value: string) => value.toLowerCase().normalize("NFD").repl
 export const money = (value: number) => `${Number(value.toFixed(2))}M`;
 
 const aliases: Record<string, string> = {
-  约基奇: "Nikola Jokic", 约老师: "Nikola Jokic", 詹姆斯: "LeBron James", 库里: "Stephen Curry",
+  约基奇: "Nikola Jokic", 约老师: "Nikola Jokic", 詹姆斯: "LeBron James", 库里: "Stephen Curry", 巴特勒: "Jimmy Butler",
   东契奇: "Luka Doncic", 杜兰特: "Kevin Durant", 字母哥: "Giannis Antetokounmpo", 亚历山大: "Shai Gilgeous-Alexander",
   文班亚马: "Victor Wembanyama", 文班: "Victor Wembanyama", 爱德华兹: "Anthony Edwards", 哈登: "James Harden",
   塔图姆: "Jayson Tatum", 布伦森: "Jalen Brunson", 恩比德: "Joel Embiid", 里夫斯: "Austin Reaves",
   切特: "Chet Holmgren", 霍姆格伦: "Chet Holmgren", sga: "Shai Gilgeous-Alexander",
 };
 
-export function resolvePlayer(rows: TelegramPlayer[], input: string) {
+export function resolvePlayer<T extends { id: string; name: string }>(rows: T[], input: string) {
   const value = norm(aliases[input.trim().toLowerCase()] ?? input);
   const byId = rows.find((p) => p.id === input);
   if (byId) return byId;

@@ -6,6 +6,7 @@
 
 import { rngFor, PRNG } from "../rng";
 import { assignStarters } from "../positions";
+import type { LoadMode, Scheme } from "../coaching";
 import type { BoxPlayerLine, BoxScoreJson, GmTactics, Position } from "../types";
 
 export const GAME_SIM_VERSION = "GAME-SIM v2.1";
@@ -37,6 +38,7 @@ export interface SimPlayer {
 export interface RotationConfig {
   starters: string[];
   minutes?: Record<string, number>;
+  coreIds?: string[];
 }
 
 export interface SimTeam {
@@ -45,6 +47,8 @@ export interface SimTeam {
   players: SimPlayer[];
   config?: RotationConfig | null;
   tactics?: GmTactics;
+  scheme?: Scheme | null;
+  loads?: Record<string, LoadMode>;
   /** 0-100 roster chemistry (fit, continuity, mood) — nudges team efficiency. */
   chemistry?: number;
   /** -1..1 weekly form drift — correlated cross-game noise so wins aren't
@@ -92,9 +96,14 @@ export const FOULS_TO_FOUL_OUT = 6;
  * plan always sums to exactly MIN (240).
  */
 export function buildRotation(team: SimTeam, rng: PRNG, opts: BuildRotationOpts = {}): Slot[] {
-  const avail = team.players.filter((p) => !p.injury || p.injury.weeksRemaining <= 0);
+  let avail = team.players.filter((p) => !p.injury || p.injury.weeksRemaining <= 0);
   if (avail.length < 5) return [];
   const playoff = !!opts.playoff;
+  if (!playoff && opts.backToBack && team.loads) {
+    const rest = avail.filter(p => team.loads?.[p.id] === "manage")
+      .sort((a, b) => a.stamina - b.stamina).slice(0, avail.length - 5);
+    if (rest.length) avail = avail.filter(p => !rest.includes(p));
+  }
 
   // Starters: manager config wins when valid; otherwise best role+overall.
   let starterIds: string[] | null = null;
@@ -138,6 +147,12 @@ export function buildRotation(team: SimTeam, rng: PRNG, opts: BuildRotationOpts 
     .filter((p) => !starterSet.has(p.id) && !(cfg?.minutes?.[p.id] != null && cfg.minutes[p.id] > 0))
     .sort((a, b) => (ROLE_BASE_MINUTES[b.role] ?? 12) - (ROLE_BASE_MINUTES[a.role] ?? 12) || b.ratings.overall - a.ratings.overall);
   const benchIdx = new Map<string, number>(benchPool.map((p, i) => [p.id, i]));
+  if (team.scheme === "seven") {
+    const fixed = avail.length - benchPool.length;
+    const autoStarters = avail.filter(p => starterSet.has(p.id) && (cfg?.minutes?.[p.id] ?? 0) <= 0).length;
+    const needed = Math.max(7 - fixed, Math.ceil(budget / 48) - autoStarters, 0);
+    avail = avail.filter(p => (benchIdx.get(p.id) ?? -1) < needed);
+  }
 
   const slots: Slot[] = avail.map((p) => {
     const isStarter = starterSet.has(p.id);
@@ -155,6 +170,7 @@ export function buildRotation(team: SimTeam, rng: PRNG, opts: BuildRotationOpts 
     if (playoff) base = isStarter ? base + 1.5 : bi === 0 ? base + 1 : base * 0.75;
     // Only redistribute automatic minutes. Explicit minute targets own their budget.
     if (team.tactics?.rotation === "tight" && !isStarter && bi !== 0) base *= 0.5;
+    if (team.scheme === "seven" && bi === 1) base = 20;
     if (team.tactics?.rotation === "deep" && !isStarter) base = Math.max(base, (bi ?? 0) < 6 ? 14 : 4);
     // Fatigue = load management: starters lose minutes faster than bench
     // players, so a tired team spreads the load (and gets worse). Stars carry
@@ -162,7 +178,9 @@ export function buildRotation(team: SimTeam, rng: PRNG, opts: BuildRotationOpts 
     const staminaF = p.role === "STAR" ? 0.92 + 0.08 * p.stamina : isStarter ? 0.87 + 0.13 * p.stamina : 0.93 + 0.07 * p.stamina;
     // Back-to-backs push the same direction: stars get lighter nights.
     const b2bF = b2b ? (isStarter ? 0.94 : 1.0) : 1;
-    const plan = base * staminaF * b2bF;
+    const load = team.loads?.[p.id];
+    const workload = load === "push" ? 1.22 : load === "manage" && !playoff ? 0.72 : 1;
+    const plan = base * staminaF * b2bF * workload;
     return { player: p, plan: Math.max(0, plan), played: 0, fouls: 0, out: false };
   });
 
@@ -180,10 +198,23 @@ export function buildRotation(team: SimTeam, rng: PRNG, opts: BuildRotationOpts 
   }
   const sum = slots.reduce((a, s) => a + s.plan, 0);
   if (sum > 0) for (const s of slots) s.plan = (s.plan / sum) * MIN;
+  const customPlan = team.scheme === "seven" || slots.some(s => team.loads?.[s.player.id]);
+  if (customPlan) {
+    // Redistribute any minutes beyond regulation among the remaining automatic slots.
+    let free = autoSlots;
+    while (free.some(s => s.plan > 48)) {
+      const excess = free.reduce((total, s) => total + Math.max(0, s.plan - 48), 0);
+      for (const s of free) s.plan = Math.min(48, s.plan);
+      free = free.filter(s => s.plan < 48);
+      if (!free.length) break;
+      for (const s of free) s.plan += excess / free.length;
+    }
+  }
   // Rounding to 0.1 then re-balance the residual onto the heaviest slot.
   for (const s of slots) s.plan = Math.round(s.plan * 10) / 10;
   const residual = Math.round((MIN - slots.reduce((a, s) => a + s.plan, 0)) * 10) / 10;
-  if (slots.length > 0) slots[0].plan = Math.round(Math.max(0, slots[0].plan + residual) * 10) / 10;
+  const target = customPlan ? autoSlots.find(s => s.plan + residual <= 48 && s.plan + residual >= 0) ?? slots[0] : slots[0];
+  if (target) target.plan = Math.round(Math.max(0, target.plan + residual) * 10) / 10;
   slots.sort((a, b) => b.plan - a.plan);
   return slots;
 }
@@ -404,6 +435,7 @@ export function simulateGame(
       // Star-driven usage: overall + real scoring share concentrate attempts.
       // An 89-OVR high-usage player should dwarf an end-of-bench body ~3-4x.
       let w = Math.max(0.5, (p.ratings.overall - 66) * 0.24) + p.usageTendency * 13;
+      if (side.team.config?.coreIds?.includes(p.id)) w *= 1.2;
       if (clutch && (p.role === "STAR" || p.ratings.overall >= 85)) w *= 1.7; // stars demand the ball late
       if (!clutch && Math.abs(margin) > 22) w *= 0.8; // stars rest mentally in blowouts
       w *= tire(s) * (0.9 + 0.1 * p.stamina);

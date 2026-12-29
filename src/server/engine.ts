@@ -27,16 +27,19 @@ import { generateDemoLeague, DEMO_PROVIDER, DEMO_LICENSE, demoSource } from "@/d
 import { loadRealPayload } from "@/data/real";
 import { importData } from "./import";
 import { RATING_VERSION } from "@/domain/ratings";
-import { createSchedule, advanceDay, applyDevelopment, applyMonthlyMorale, isoAddDays, type LeagueState, type LeaguePlayer, type LeagueTeam, type LeagueGame } from "@/domain/sim/season";
+import { createSchedule, advanceDay, applyDevelopment, applyMonthlyMorale, forecastMinutes, isoAddDays, type LeagueState, type LeaguePlayer, type LeagueTeam, type LeagueGame } from "@/domain/sim/season";
 import { afterGmDay, beforePlayoffs, goals, newCareer, tacticsText, validTactics, type GmCareer } from "@/domain/gm";
+import { activeScheme, schemeBonus, schemes, type LoadMode } from "@/domain/coaching";
 import { clutchRecap, leagueNews, seasonReview } from "@/domain/gmSeason";
 import { applyChoice, careerFor, careerView, recordAwards, saveCareer } from "./mygm";
 import { CBA, CBA_VERSION, capSnapshot, round2, maxContractValue, contractEndSeason, salaryForSeason, seasonMoney } from "@/domain/salary";
 import { validateTrade, generateTradeOffers, TRADE_RULES_VERSION, aiEvaluateTrade, needPremium, playerValue, type TradeTeam, type TradePlayer, type TradePick, type OfferAssetRef } from "@/domain/trade";
 import { computeChemistry, CHEMISTRY_VERSION } from "@/domain/chemistry";
 import { runLottery, aiDraftPick, prospectRookieContract, generateScoutingReport, registerProspectRatings, clearProspectCache, generateDraftClass, resolveDraftClassProfile, type DraftProspect } from "@/domain/draft";
+import { draftPackages } from "@/domain/draftNight";
+import { finishFranchiseSeason, nominate, type Franchise } from "@/domain/franchise";
 import { hashSeed, rngFor } from "@/domain/rng";
-import { canAfford, evaluateOffer, aiCompetitionLevel, suggestedContract, askingSalaryFor, isRestrictedFa, extensionTerms } from "@/domain/freeagency";
+import { type SigningMechanism, availableExceptions, canAfford, evaluateOffer, aiCompetitionLevel, suggestedContract, askingSalaryFor, isRestrictedFa, extensionTerms } from "@/domain/freeagency";
 import { classifyTeamPhase, classifyTeamProfile } from "@/domain/aiGm";
 import type { DraftClassOverride, GmTactics, PlayerRatings, SeasonPhase, TradeParty, DevelopmentState } from "@/domain/types";
 
@@ -493,6 +496,10 @@ export function loadLeagueState(saveId: string, opts: { includeGames?: boolean }
     playoffs: ((save.phaseState as Record<string, unknown> | null)?.playoffs as LeagueState["playoffs"]) ?? null,
     rotation: ((save.phaseState as Record<string, unknown> | null)?.rotation as LeagueState["rotation"]) ?? {},
     tactics: gm && typeof user === "string" ? { [strip(user)]: gm.tactics } : undefined,
+    coaching: gm && typeof user === "string" ? {
+      teamId: strip(user), scheme: activeScheme(gm), loads: gm.loads ?? {},
+      reserve: (save.phaseState?.loadReserve as Record<string, number> | undefined) ?? {},
+    } : undefined,
     // Injury generation is opt-in. Preserve an explicit false for saves where
     // the manager re-enabled injuries, while old saves without the key inherit
     // the new default of no injuries.
@@ -583,6 +590,7 @@ export function persistState(state: LeagueState, extra?: { phaseState?: Record<s
     const basePhaseState = getPhaseState(state.saveId);
     const phaseState = {
       ...basePhaseState,
+      ...(state.coaching && Object.keys(state.coaching.reserve).length && { loadReserve: state.coaching.reserve }),
       ...(state.playoffs ? { playoffs: state.playoffs } : {}),
       ...(extra?.phaseState ?? {}),
     };
@@ -685,11 +693,50 @@ export function startGmCareer(saveId: string) {
   });
 }
 
+export function setGmScheme(saveId: string, scheme: keyof typeof schemes) {
+  if (!Object.hasOwn(schemes, scheme)) throw new EngineError("TACTICS", "未知的轮换体系");
+  getDb().transaction(() => {
+    const { career } = careerFor(gmSave(saveId));
+    career.scheme = scheme;
+    career.tactics = { ...schemes[scheme].tactics };
+    saveCareer(saveId, career);
+    logEvent(saveId, "GM", `轮换体系 · ${schemes[scheme].label} · ${tacticsText(career.tactics)}`);
+  });
+}
+
+export function setPlayerLoad(saveId: string, playerId: string, mode: LoadMode) {
+  if (!["push", "normal", "manage"].includes(mode)) throw new EngineError("LOAD", "未知的负荷模式");
+  getDb().transaction(() => {
+    const { career, teamId } = careerFor(gmSave(saveId));
+    const player = getDb().select().from(playersT).where(and(
+      eq(playersT.id, `${saveId}:${playerId}`), eq(playersT.teamId, `${saveId}:${teamId}`),
+    )).get();
+    if (!player || !["ACTIVE", "INJURED"].includes(player.status)) throw new EngineError("LOAD", "球员不在本队名单中");
+    career.loads ??= {};
+    if (mode === "normal") delete career.loads[playerId];
+    else career.loads[playerId] = mode;
+    saveCareer(saveId, career);
+    logEvent(saveId, "GM", `${player.name} · ${{ push: "增加负荷", normal: "正常负荷", manage: "负荷管理" }[mode]}`);
+  });
+}
+
+export function getCoaching(saveId: string) {
+  const { teamId, career } = careerFor(gmSave(saveId));
+  const state = loadLeagueState(saveId);
+  const minutes = forecastMinutes(state, teamId);
+  const loads: Record<string, LoadMode> = {};
+  for (const [id, mode] of Object.entries(career.loads ?? {})) {
+    if (Object.hasOwn(minutes, id)) loads[id] = mode;
+  }
+  return { scheme: activeScheme(career), loads, bonus: coachingChemistry(saveId, teamId).bonus, minutes };
+}
+
 export function setGmTactics(saveId: string, tactics: GmTactics): void {
   if (!validTactics(tactics)) throw new EngineError("TACTICS", "请检查比赛节奏、防守策略和轮换深度");
   getDb().transaction(() => {
     const { career } = careerFor(gmSave(saveId));
     career.tactics = { pace: tactics.pace, defense: tactics.defense, rotation: tactics.rotation };
+    delete career.scheme;
     saveCareer(saveId, career);
     logEvent(saveId, "GM", `战术调整 · ${tacticsText(tactics)}`);
   });
@@ -699,6 +746,10 @@ export function resolveGmDecision(saveId: string, decisionId: string, choiceId: 
   return getDb().transaction(() => {
     const save = gmSave(saveId);
     const { career, teamId } = careerFor(save);
+    const choice = career.pending?.choices.find(item => item.id === choiceId);
+    if (choice?.tactics && !activeScheme({ scheme: career.scheme, tactics: { ...career.tactics, ...choice.tactics } })) {
+      delete career.scheme;
+    }
     const message = applyChoice(save, career, teamId, decisionId, choiceId, extendContract);
     if (!message) return "这项决定已过期或选项无效，请查看当前待办。";
     logEvent(saveId, "GM", message, { decisionId, choiceId });
@@ -982,8 +1033,39 @@ function findChampion(state: LeagueState): string | null {
   return [...tally.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? null;
 }
 
+function franchiseBook(save: SaveRow) {
+  const book = (save.phaseState?.franchise as Franchise | undefined) ?? { service: {}, legends: [] };
+  // Historic saves already carry award identities, even after a trade or retirement.
+  const finals = getDb().select({ id: playersT.id, name: playersT.name, season: awardsT.season })
+    .from(awardsT).innerJoin(playersT, eq(playersT.id, awardsT.playerId))
+    .where(and(eq(awardsT.saveId, save.id), eq(awardsT.type, "FMVP"),
+      eq(awardsT.teamId, String(save.phaseState?.userTeamId)))).orderBy(awardsT.season).all();
+  for (const p of finals) nominate(book, { id: stripId(p.id), name: p.name }, p.season, "总决赛 MVP");
+  return book;
+}
+
+export function getRingOfHonor(saveId: string) {
+  return franchiseBook(gmSave(saveId)).legends;
+}
+
+export function honorPlayer(saveId: string, playerId: string, retire: boolean) {
+  return getDb().transaction(tx => {
+    const save = gmSave(saveId);
+    const franchise = franchiseBook(save);
+    const entry = franchise.legends.find(p => p.id === playerId && p.decision === "pending");
+    if (!entry) throw new EngineError("STALE", "这项提名已处理或已失效。");
+    entry.decision = retire ? "retired" : "honored";
+    tx.update(saves).set({ phaseState: { ...save.phaseState, franchise }, updatedAt: now() }).where(eq(saves.id, saveId)).run();
+    const message = entry.name + " 入选队史名宿殿堂" + (retire ? "，" + entry.number + " 号球衣升上球馆穹顶。" : "，保留球衣号码。");
+    logEvent(saveId, "GM", message, { playerId, retire });
+    return message;
+  });
+}
+
 /** Roll into the draft: development, contracts, awards already handled. */
 function prepareDraft(state: LeagueState, result: AdvanceResult) {
+  const manager = stripId(String(getPhaseState(state.saveId).userTeamId ?? ""));
+  const roster = state.players.filter(p => p.teamId === manager);
   // 1) development & aging
   const devDelta = applyDevelopment(state);
   for (const d of devDelta.slice(0, 10)) {
@@ -1036,6 +1118,12 @@ function prepareDraft(state: LeagueState, result: AdvanceResult) {
         .run();
       result.notes.push(`休赛期退役 ${retired} 人：${retiredNames.slice(0, 6).join("、")}${retired > 6 ? " 等" : ""}`);
     }
+  }
+
+  if (roster.length) {
+    const save = gmSave(state.saveId);
+    const franchise = finishFranchiseSeason(franchiseBook(save), roster, state.season, result.champion === manager);
+    getDb().update(saves).set({ phaseState: { ...save.phaseState, franchise } }).where(eq(saves.id, save.id)).run();
   }
 
   // 1.6) salary-floor settlement for the season that just ended. Contracts
@@ -1979,6 +2067,10 @@ export function executeTrade(saveId: string, parties: TradeParty[], opts: { godM
 // ---------------------------------------------------------------------------
 
 export function getChemistry(saveId: string, teamId: string) {
+  return coachingChemistry(saveId, teamId).chemistry;
+}
+
+function coachingChemistry(saveId: string, teamId: string) {
   const db = getDb();
   const save = getSave(saveId);
   if (!save) throw new EngineError("NO_SAVE", "存档不存在");
@@ -1996,7 +2088,11 @@ export function getChemistry(saveId: string, teamId: string) {
   const team = db.select().from(teamsT).where(eq(teamsT.id, `${saveId}:${teamId}`)).get();
   const record = regularSeasonRecords(saveId, save.season).get(`${saveId}:${teamId}`);
   const gamesPlayed = record ? record.wins + record.losses : (team?.wins ?? 0) + (team?.losses ?? 0);
-  return computeChemistry(chemPlayers, { season: save.season, gamesPlayed, lastSeasonWins: null });
+  const chemistry = computeChemistry(chemPlayers, { season: save.season, gamesPlayed, lastSeasonWins: null });
+  const scheme = save.phaseState?.userTeamId === `${saveId}:${teamId}` ? activeScheme(save.phaseState.gm as GmCareer | undefined) : null;
+  const bonus = schemeBonus(scheme, chemPlayers, chemistry.overall);
+  chemistry.overall += bonus;
+  return { chemistry, bonus };
 }
 
 // ---------------------------------------------------------------------------
@@ -2015,6 +2111,48 @@ export function scoutUpcomingClass(saveId: string) {
       id, name: p.name, position: p.position, age: p.age, heightCm: p.heightCm, weightKg: p.weightKg,
       ratings: p.ratings, scouting: generateScoutingReport(`${saveId}:${id}`, save.seed, p.ratings, p.position),
     };
+  });
+}
+
+const workoutLimit = 5;
+
+function workoutsFor(save: SaveRow) {
+  const year = upcomingDraftYear(save);
+  const saved = save.phaseState?.workouts as { year: number; ids: string[] } | undefined;
+  return saved?.year === year ? saved : { year, ids: [] };
+}
+
+export function getScoutingBoard(saveId: string) {
+  const save = gmSave(saveId);
+  const { year, ids } = workoutsFor(save);
+  const prospects = scoutUpcomingClass(saveId).map(p => {
+    const { floor, ceiling } = p.scouting;
+    const { id, name, position, age, ratings } = p;
+    const style = ratings.threePoint >= 74 ? "外线射手" : ratings.playmaking >= 74 ? "持球发起"
+      : ratings.rebounding >= 74 ? "篮板型内线" : ratings.finishing >= 70 ? "突破攻框" : "团队拼图";
+    const bio = { id, name, position, age, style, floor, ceiling };
+    if (!ids.includes(id)) return { ...bio, scouted: false as const };
+    const risks = [...p.scouting.weaknesses];
+    const big = position === "C" || position === "PF";
+    if ((big ? ratings.interiorD : ratings.perimeterD) < 65) risks.push(big ? "禁区保护偏弱" : "单防容易失位");
+    const bmi = p.weightKg / ((p.heightCm / 100) ** 2);
+    if (bmi < 21 || bmi > 27) risks.push("体型偏离常规，需复查负荷与伤病风险");
+    return { ...bio, scouted: true as const, ratings, scouting: { ...p.scouting, weaknesses: risks } };
+  }).sort((a, b) => b.ceiling + b.floor - a.ceiling - a.floor || a.name.localeCompare(b.name));
+  return { year, remaining: workoutLimit - ids.length, prospects };
+}
+
+export function scoutProspect(saveId: string, playerId: string) {
+  getDb().transaction(tx => {
+    const save = gmSave(saveId);
+    const workouts = workoutsFor(save);
+    const player = scoutUpcomingClass(saveId).find(p => p.id === playerId);
+    if (!player) throw new EngineError("STALE", "这名新秀已离开本届选秀池。");
+    if (workouts.ids.includes(playerId)) return;
+    if (workouts.ids.length >= workoutLimit) throw new EngineError("LIMIT", "本届 5 次试训已用完。");
+    workouts.ids.push(playerId);
+    tx.update(saves).set({ phaseState: { ...save.phaseState, workouts }, updatedAt: now() }).where(eq(saves.id, saveId)).run();
+    logEvent(saveId, "DRAFT", "完成试训 · " + player.name, { playerId, year: workouts.year });
   });
 }
 
@@ -2048,6 +2186,32 @@ export function getDraftOrder(saveId: string) {
   return draft.order.map((slot) => {
     const pick = picks.find((p) => p.round === slot.round && p.originalTeamId === `${saveId}:${slot.originalTeamId ?? slot.holderTeamId}`);
     return pick ? { ...slot, holderTeamId: pick.holderTeamId.split(":").slice(1).join(":") } : slot;
+  });
+}
+
+export function getDraftPackages(saveId: string) {
+  const save = gmSave(saveId);
+  if (save.phase !== "DRAFT") return [];
+  const picks = getDb().select().from(picksT).where(eq(picksT.saveId, saveId)).all().map(p => ({
+    ...p, id: stripId(p.id), holderTeamId: stripId(p.holderTeamId), originalTeamId: stripId(p.originalTeamId),
+  }));
+  const year = save.season - 1;
+  const clock = 1 + picks.filter(p => p.year === year && p.status === "EXERCISED").length;
+  const draft = save.phaseState?.draft as { lastTrade?: number } | undefined;
+  if (draft?.lastTrade === clock) return [];
+  return draftPackages(getDraftOrder(saveId), picks, year, stripId(String(save.phaseState?.userTeamId)), clock);
+}
+
+export function acceptDraftPackage(saveId: string, id: string) {
+  return getDb().transaction(tx => {
+    const offer = getDraftPackages(saveId).find(pkg => pkg.id === id);
+    if (!offer) throw new EngineError("STALE", "该签位报价已过期，请查看最新顺位。");
+    const result = executeTrade(saveId, offer.parties);
+    if (!result.executed) throw new EngineError("INVALID", result.validation.issues.map(i => i.message).join("；"));
+    const phase = getPhaseState(saveId);
+    const draft = { ...(phase.draft as Record<string, unknown>), lastTrade: offer.clock };
+    tx.update(saves).set({ phaseState: { ...phase, draft }, updatedAt: now() }).where(eq(saves.id, saveId)).run();
+    return "与 " + offer.partner + " 成交 · 送出 " + offer.give + "，得到 " + offer.receive;
   });
 }
 
@@ -2710,25 +2874,17 @@ const AI_APRON_FILLER_MAX = 74; // above the second apron only low-tier players 
 
 type FaRow = typeof playersT.$inferSelect;
 
-/** One AI team's shot at one free agent at honest market value. */
-/** What an AI team can actually offer this FA: cap space → MLE → minimum,
- * mirroring the branches in aiTrySignFreeAgent. null = can't afford. */
+/** Daily AI offers use the same apron, dead money and exception limits as live bids. */
 function aiAffordableSalary(
-  c: { ratings: { overall: number } },
-  roster: unknown[],
-  snap: ReturnType<typeof capSnapshot>,
-  offerSalary: number,
-  asking: number,
-  mleUsed: boolean,
-  money: ReturnType<typeof seasonMoney>,
+  c: FaRow, snap: ReturnType<typeof capSnapshot>, offerSalary: number, asking: number,
+  mleUsed: boolean, season: number, bird: boolean,
 ): number | null {
-  void roster;
-  let salary: number | null = null;
-  if (!snap.overCap) salary = Math.min(offerSalary, snap.capSpace);
-  else if (!snap.overSecondApron && !mleUsed) salary = Math.min(offerSalary, money.midLevelException);
-  else if (c.ratings.overall < AI_APRON_FILLER_MAX) salary = money.minimumSalary;
-  if (salary == null || salary < money.minimumSalary) return null;
-  if (salary < asking * 0.88 && salary > money.minimumSalary + 0.01) return null;
+  const money = seasonMoney(season);
+  const max = maxContractValue(c.yearsPro, 1, season).firstYear;
+  const { mle } = availableExceptions(snap, season, mleUsed, true);
+  const budget = bird ? max : Math.max(snap.capSpace, mle, money.minimumSalary);
+  const salary = round2(Math.min(offerSalary, max, budget));
+  if (salary < asking * 0.88 && (salary > money.minimumSalary || c.ratings.overall >= AI_APRON_FILLER_MAX)) return null;
   return salary;
 }
 
@@ -2738,6 +2894,7 @@ interface FaOfferSheet {
   fromTeamId: string;    // full id of the AI team extending the sheet
   salary: number;
   years: number;
+  mechanism?: SigningMechanism;
   expiresOn: string;     // date; incumbent has until then to match
 }
 
@@ -2772,12 +2929,19 @@ function aiTrySignFreeAgent(
     season,
   );
   const money = seasonMoney(season);
-  const snap = capSnapshot(roster, roster.length, 0, season);
+  const bird = c.lastTeamId === teamFullId;
+  const snap = capSnapshot(roster, roster.length, deadCapHit(saveId, shortId(teamFullId)), season);
   // Money floor (same rule the user's offers face): a player with a market
   // doesn't take <88% of his ask because it's all the room a team has left.
-  const salary = aiAffordableSalary(c, roster, snap, offer.avgSalary, asking, opts.mleUsed, money);
+  const salary = aiAffordableSalary(c, snap, offer.avgSalary, asking, opts.mleUsed, season, bird);
   if (salary == null) return null;
   const years = Math.max(1, Math.min(CBA.maxContractYears, c.age >= 32 ? 2 : 3));
+  signMarketPlayer(q, season, teamFullId, c, salary, years);
+  return { usedMle: !bird && snap.capSpace <= 0 && salary > money.minimumSalary };
+}
+
+function signMarketPlayer(q: Pick<ReturnType<typeof getDb>, "update">, season: number, teamFullId: string, c: FaRow, salary: number, years: number) {
+  const money = seasonMoney(season);
   q.update(playersT)
     .set({
       teamId: teamFullId,
@@ -2787,7 +2951,7 @@ function aiTrySignFreeAgent(
       contract: {
         type: salary >= money.salaryCap * 0.28 ? "MAX" : salary <= money.minimumSalary + 0.01 ? "MINIMUM" : "VETERAN",
         years: Array.from({ length: years }, (_, i) => ({ season: season + i, salary: round2(salary) })),
-        birdRights: false,
+        birdRights: c.lastTeamId === teamFullId,
         noTrade: false,
         option: null,
         signedSeason: season,
@@ -2795,7 +2959,6 @@ function aiTrySignFreeAgent(
     })
     .where(eq(playersT.id, c.id))
     .run();
-  return { usedMle: snap.overCap && salary > money.minimumSalary + 0.01 };
 }
 
 /** One day of AI free-agency signings while the user's window is open. */
@@ -2807,6 +2970,10 @@ function runAiFreeAgencyDay(saveId: string, date: string): number {
   const userFull = (ps.userTeamId as string | undefined) ?? null;
   const mleKey = `faMleUsed:${save.season}`;
   const mleUsed = new Set<string>((ps[mleKey] as string[] | undefined) ?? []);
+  const bids = activeBids(ps, save);
+  const live = bids.filter(bid => bid.expiresOn > save.currentDate);
+  if (live.length !== bids.length) saveBids(save, live);
+  const negotiating = new Set(live.map(bid => `${saveId}:${bid.playerId}`));
   const rng = rngFor(save.seed, `fa-churn:${save.season}:${date}`);
 
   const aiTeamIds = db
@@ -2829,26 +2996,15 @@ function runAiFreeAgencyDay(saveId: string, date: string): number {
   const sheets = [...((ps[sheetKey] as FaOfferSheet[] | undefined) ?? [])];
   const money = seasonMoney(save.season);
   let sheetsChanged = false;
-  for (const sh of sheets.filter((s) => date >= s.expiresOn)) {
+  let signed = 0;
+  const expiredSheets = sheets.filter(s => save.currentDate >= s.expiresOn);
+  for (const sh of expiredSheets) {
     const p = db.select().from(playersT).where(eq(playersT.id, sh.playerId)).get();
     if (p && p.status === "FREE_AGENT") {
-      db.update(playersT)
-        .set({
-          teamId: sh.fromTeamId,
-          lastTeamId: sh.fromTeamId,
-          status: "ACTIVE",
-          role: "BENCH",
-          contract: {
-            type: sh.salary >= money.salaryCap * 0.28 ? "MAX" : "VETERAN",
-            years: Array.from({ length: sh.years }, (_, i) => ({ season: save.season + i, salary: sh.salary })),
-            birdRights: false,
-            noTrade: false,
-            option: null,
-            signedSeason: save.season,
-          },
-        })
-        .where(eq(playersT.id, sh.playerId))
-        .run();
+      signMarketPlayer(db, save.season, sh.fromTeamId, p, sh.salary, sh.years);
+      consumeFaException(save, sh.fromTeamId, sh.mechanism);
+      if (sh.mechanism === "MLE") mleUsed.add(sh.fromTeamId);
+      signed++;
       logEvent(saveId, "FA", `报价单未被匹配：${p.name} 加盟 ${shortId(sh.fromTeamId)}（${sh.salary}M × ${sh.years} 年）`, { playerId: sh.playerId, teamId: sh.fromTeamId });
     }
     sheets.splice(sheets.indexOf(sh), 1);
@@ -2857,36 +3013,38 @@ function runAiFreeAgencyDay(saveId: string, date: string): number {
   if (sheetsChanged) {
     db.update(saves).set({ phaseState: { ...getPhaseState(saveId), [sheetKey]: sheets } as never, updatedAt: now() }).where(eq(saves.id, saveId)).run();
   }
+  // Reserve each offering team's roster spot and budget through the matching window.
+  const reservedTeams = new Set(sheets.map(sheet => sheet.fromTeamId));
   const pendingSheets = new Set(sheets.map((s) => s.playerId));
+  const expiredPlayers = new Set(expiredSheets.map(sheet => sheet.playerId));
 
-  if (!pool.length || !aiTeamIds.length) return 0;
-
-  let signed = 0;
+  if (!pool.length || !aiTeamIds.length) return signed;
   const MAX_SIGNINGS_PER_DAY = 4;
   for (const c of pool) {
     if (signed >= MAX_SIGNINGS_PER_DAY) break;
-    if (pendingSheets.has(c.id)) continue; // under an offer sheet — awaiting the match window
+    if (negotiating.has(c.id) || pendingSheets.has(c.id) || expiredPlayers.has(c.id)) continue; // under an offer sheet — awaiting the match window
     // Signing speed scales with talent: stars go early in July, minimum-tier
     // bodies linger into camp — like the real market.
     const chance = Math.min(0.85, Math.max(0.03, (c.ratings.overall - 62) * 0.05));
     if (!rng.chance(chance)) continue;
     const asking = askingSalaryFor(c.contract, c.yearsPro, c.ratings.overall, c.age, save.season);
-    const suggested = suggestedContract(
+    const suggested = Math.min(maxContractValue(c.yearsPro, 1, save.season).firstYear, suggestedContract(
       { id: c.id, name: c.name, position: c.position, age: c.age, ratings: { overall: c.ratings.overall, potential: c.ratings.potential }, status: "FREE_AGENT", askingSalary: asking, askingYears: Math.max(1, Math.min(4, c.age >= 32 ? 2 : 4)), contract: c.contract },
       save.season,
-    ).avgSalary;
+    ).avgSalary);
 
     // Restricted FA on the USER's expired rookie: suitors extend an offer
     // sheet (3 days to match) instead of signing him outright. That's how a
     // GM learns his young core is being poached — and gets to respond.
     if (isRestrictedFa(c) && c.lastTeamId === userFull) {
-      const suitors = [...aiTeamIds].sort(() => rng.float(0, 1) - rng.float(0, 1));
+      const suitors = rng.shuffle(aiTeamIds);
       for (const teamId of suitors) {
+        if (reservedTeams.has(teamId)) continue;
         const roster = db.select().from(playersT).where(and(eq(playersT.saveId, saveId), eq(playersT.teamId, teamId))).all()
           .filter((p) => p.status === "ACTIVE" || p.status === "INJURED");
         if (roster.length >= AI_ROSTER_TARGET) continue;
-        const snap = capSnapshot(roster, roster.length, 0, save.season);
-        const sal = aiAffordableSalary(c, roster, snap, suggested, asking, mleUsed.has(teamId), money);
+        const snap = capSnapshot(roster, roster.length, deadCapHit(saveId, shortId(teamId)), save.season);
+        const sal = aiAffordableSalary(c, snap, suggested, asking, mleUsed.has(teamId), save.season, false);
         if (sal == null) continue;
         const sheet: FaOfferSheet = {
           id: `sheet:${c.id.split(":").slice(1).join(":")}`,
@@ -2894,12 +3052,13 @@ function runAiFreeAgencyDay(saveId: string, date: string): number {
           fromTeamId: teamId,
           salary: sal,
           years: Math.max(1, Math.min(CBA.maxContractYears, c.age >= 32 ? 2 : 3)),
-          expiresOn: isoAddDays(date, 3),
+          expiresOn: isoAddDays(save.currentDate, 3),
+          mechanism: snap.capSpace <= 0 && sal > money.minimumSalary ? "MLE" : "SPACE",
         };
         sheets.push(sheet);
         db.update(saves).set({ phaseState: { ...getPhaseState(saveId), [sheetKey]: sheets } as never, updatedAt: now() }).where(eq(saves.id, saveId)).run();
         logEvent(saveId, "FA", `报价单：${shortId(teamId)} 向你的受限自由球员 ${c.name} 开出 ${sal.toFixed(1)}M × ${sheet.years} 年——3 天内可匹配或放人`, { sheetId: sheet.id, playerId: c.id, teamId });
-        if (snap.overCap && sal > money.minimumSalary + 0.01) mleUsed.add(teamId);
+        reservedTeams.add(teamId);
         break;
       }
       continue;
@@ -2909,25 +3068,10 @@ function runAiFreeAgencyDay(saveId: string, date: string): number {
     // players get matched more often — that's the whole point of RFA.
     if (isRestrictedFa(c) && c.lastTeamId && c.lastTeamId !== userFull) {
       const matchProb = c.ratings.overall >= 85 ? 0.85 : c.ratings.overall >= 75 ? 0.7 : 0.5;
-      if (rng.chance(matchProb)) {
+      if (!reservedTeams.has(c.lastTeamId) && rng.chance(matchProb) && toTradeTeam(saveId, shortId(c.lastTeamId)).players.length < CBA.offseasonRosterMax) {
         const inc = c.lastTeamId;
         const years = Math.max(1, Math.min(CBA.maxContractYears, c.age >= 32 ? 2 : 3));
-        db.update(playersT)
-          .set({
-            teamId: inc,
-            status: "ACTIVE",
-            role: "BENCH",
-            contract: {
-              type: suggested >= money.salaryCap * 0.28 ? "MAX" : "VETERAN",
-              years: Array.from({ length: years }, (_, i) => ({ season: save.season + i, salary: round2(suggested) })),
-              birdRights: false,
-              noTrade: false,
-              option: null,
-              signedSeason: save.season,
-            },
-          })
-          .where(eq(playersT.id, c.id))
-          .run();
+        signMarketPlayer(db, save.season, inc, c, suggested, years);
         logEvent(saveId, "FA", `${shortId(inc)} 匹配报价留住受限自由球员 ${c.name}`, { playerId: c.id, teamId: inc });
         signed++;
         continue;
@@ -2940,6 +3084,7 @@ function runAiFreeAgencyDay(saveId: string, date: string): number {
     // depends on the engine's sort implementation.)
     const suitors = rng.shuffle(aiTeamIds);
     for (const teamId of suitors) {
+      if (reservedTeams.has(teamId)) continue;
       const res = aiTrySignFreeAgent(db, saveId, save.season, teamId, c, {
         mleUsed: mleUsed.has(teamId),
         targetRoster: AI_ROSTER_TARGET,
@@ -2989,27 +3134,11 @@ export function startNewSeason(saveId: string) {
   const sheetKey = `offerSheets:${save.season}`;
   const pendingSheets = [...((getPhaseState(saveId)[sheetKey] as FaOfferSheet[] | undefined) ?? [])];
   if (pendingSheets.length) {
-    const money = seasonMoney(save.season);
     for (const sh of pendingSheets) {
       const p = db.select().from(playersT).where(eq(playersT.id, sh.playerId)).get();
       if (p?.status === "FREE_AGENT") {
-        db.update(playersT)
-          .set({
-            teamId: sh.fromTeamId,
-            lastTeamId: sh.fromTeamId,
-            status: "ACTIVE",
-            role: "BENCH",
-            contract: {
-              type: sh.salary >= money.salaryCap * 0.28 ? "MAX" : "VETERAN",
-              years: Array.from({ length: sh.years }, (_, i) => ({ season: save.season + i, salary: sh.salary })),
-              birdRights: false,
-              noTrade: false,
-              option: null,
-              signedSeason: save.season,
-            },
-          })
-          .where(eq(playersT.id, sh.playerId))
-          .run();
+        signMarketPlayer(db, save.season, sh.fromTeamId, p, sh.salary, sh.years);
+        consumeFaException(save, sh.fromTeamId, sh.mechanism);
         logEvent(saveId, "FA", `报价单到期未匹配：${p.name} 加盟 ${shortId(sh.fromTeamId)}`, { sheetId: sh.id, playerId: sh.playerId });
       }
     }
@@ -3187,6 +3316,10 @@ export function startNewSeason(saveId: string) {
     // The manager's rotation is multi-season intent — keep it. Stale starter
     // ids are validated per game in buildRotation and fall back to auto.
     if (prevPs.rotation) carried.rotation = prevPs.rotation;
+    const baeKey = `faBaeUsed:${save.season}`;
+    if (prevPs[baeKey]) carried[baeKey] = prevPs[baeKey];
+    if (prevPs.franchise) carried.franchise = prevPs.franchise;
+    if (prevPs.workouts) carried.workouts = prevPs.workouts;
     if (prevPs.gm && userTeamFullId) {
       // Grade the opening roster after the draft, signings and cuts, independent of when the GM last visited the market.
       refreshAiPhases(saveId);
@@ -3219,8 +3352,239 @@ export function startNewSeason(saveId: string) {
 // Free agency offers
 // ---------------------------------------------------------------------------
 
+function faUsage(ps: Record<string, unknown>, season: number, fullId: string) {
+  const used = (key: string) => (ps[key] as string[] | undefined)?.includes(fullId) ?? false;
+  return {
+    mleUsed: used(`faMleUsed:${season}`) || (fullId === ps.userTeamId && !!ps[`mleUsed:${season}`]),
+    baeUsed: used(`faBaeUsed:${season}`) || used(`faBaeUsed:${season - 1}`),
+  };
+}
+
+function faLimits(ps: Record<string, unknown>, season: number, fullId: string, cap: ReturnType<typeof capSnapshot>) {
+  const usage = faUsage(ps, season, fullId);
+  return availableExceptions(cap, season, usage.mleUsed, usage.baeUsed);
+}
+
+function consumeFaException(save: SaveRow, fullId: string, mechanism?: SigningMechanism) {
+  if (mechanism !== "MLE" && mechanism !== "BAE") return;
+  const ps = getPhaseState(save.id);
+  const key = `${mechanism === "MLE" ? "faMleUsed" : "faBaeUsed"}:${save.season}`;
+  ps[key] = [...new Set([...(ps[key] as string[] ?? []), fullId])];
+  if (mechanism === "MLE" && fullId === ps.userTeamId) ps[`mleUsed:${save.season}`] = true;
+  getDb().update(saves).set({ phaseState: ps as never, updatedAt: now() }).where(eq(saves.id, save.id)).run();
+}
+
+function signingRoom(save: SaveRow, ps: Record<string, unknown>, team: TradeTeam, player: FaRow, years: number, salary: number) {
+  const fullId = `${save.id}:${team.id}`;
+  const usage = faUsage(ps, save.season, fullId);
+  return canAfford(team, salary, team.players.length + 1, team.deadMoney, usage.mleUsed, save.season, usage.baeUsed, years, player.lastTeamId === fullId);
+}
+
+function assessFaOffer(save: SaveRow, team: TradeTeam, player: FaRow, years: number, avgSalary: number,
+  option: "TO" | "PO" | null, core = false, contested?: boolean) {
+  const fa = {
+    ...player, status: "FREE_AGENT" as const,
+    askingSalary: askingSalaryFor(player.contract, player.yearsPro, player.ratings.overall, player.age, save.season),
+    askingYears: player.age >= 32 ? 2 : 4,
+  };
+  const competition = contested === undefined ? aiCompetitionLevel(fa, save.seed, save.season) : contested ? 25 : 0;
+  const chemistry = contested === undefined ? undefined : getChemistry(save.id, team.id).overall;
+  return evaluateOffer(fa, { years, avgSalary, option, core, chemistry }, team, save.seed,
+    `fa:${save.season}:${shortId(player.id)}`, competition, save.season, player.lastTeamId === `${save.id}:${team.id}`);
+}
+
+function commitCoreRole(saveId: string, team: TradeTeam, playerId: string) {
+  const ps = getPhaseState(saveId);
+  const rotation = ps.rotation as Record<string, { starters: string[]; minutes: Record<string, number> }> | undefined;
+  const previous = rotation?.[team.id];
+  const available = getDb().select().from(playersT).where(eq(playersT.teamId, `${saveId}:${team.id}`)).all()
+    .filter(p => p.status === "ACTIVE" && !p.injury?.weeksRemaining)
+    .sort((a, b) => b.ratings.overall - a.ratings.overall)
+    .map(p => shortId(p.id));
+  const starters = new Set([playerId]);
+  for (const id of [...(previous?.starters ?? []), ...available]) {
+    if (starters.size === 5) break;
+    if (available.includes(id)) starters.add(id);
+  }
+  if (starters.size === 5) setRotation(saveId, team.id, [...starters], { ...previous?.minutes, [playerId]: 36 }, playerId);
+}
+
+function activeBids(ps: Record<string, unknown>, save: SaveRow): FaBid[] {
+  if (save.phase !== "FREE_AGENCY") return [];
+  return (ps[`faBids:${save.season}`] as FaBid[] | undefined) ?? [];
+}
+
+function saveBids(save: SaveRow, bids: FaBid[]) {
+  const phaseState = { ...getPhaseState(save.id), [`faBids:${save.season}`]: bids };
+  getDb().update(saves).set({ phaseState: phaseState as never, updatedAt: now() }).where(eq(saves.id, save.id)).run();
+}
+
+function bestRival(save: SaveRow, ps: Record<string, unknown>, player: FaRow, bid: FaBid) {
+  const ask = askingSalaryFor(player.contract, player.yearsPro, player.ratings.overall, player.age, save.season);
+  const max = maxContractValue(player.yearsPro, 1, save.season).firstYear;
+  const money = seasonMoney(save.season);
+  const years = player.age >= 32 ? 2 : 3;
+  let best: { team: TradeTeam; salary: number; years: number; score: number; mechanism: SigningMechanism } | null = null;
+  const teams = getDb().select().from(teamsT).where(eq(teamsT.saveId, save.id)).all();
+  const pending = new Set(listOfferSheets(save.id).map(sheet => sheet.fromTeamId));
+  for (const row of teams) {
+    if (row.id === ps.userTeamId || pending.has(row.id)) continue;
+    const team = toTradeTeam(save.id, shortId(row.id));
+    const cap = capSnapshot(team.players, team.players.length, team.deadMoney, save.season);
+    const { mle, bae } = faLimits(ps, save.season, row.id, cap);
+    const budget = player.lastTeamId === row.id ? max : Math.max(cap.capSpace, mle, years <= 2 ? bae : 0, money.minimumSalary);
+    const rng = rngFor(save.seed, `fa-rival:${save.season}:${bid.playerId}:${team.id}`);
+    const ceiling = ask * rng.float(1.04, 1.17);
+    const target = bid.round === 1 ? ask * rng.float(0.95, 1.02)
+      : Math.min(ceiling, Math.max(ask * (0.97 + bid.round * 0.04), bid.salary * 1.03));
+    const salary = round2(Math.min(max, budget, Math.max(money.minimumSalary, target)));
+    const room = signingRoom(save, ps, team, player, years, salary);
+    if (!room.ok || salary < ask * 0.88) continue;
+    const result = assessFaOffer(save, team, player, years, salary, null, false, true);
+    if (result.accept && (!best || result.score > best.score)) {
+      best = { team, salary, years, score: result.score, mechanism: room.mechanism };
+    }
+  }
+  return best;
+}
+
+function playFaRound(save: SaveRow, bid: FaBid, action: BidAction | null): BidResult {
+  const db = getDb();
+  const ps = getPhaseState(save.id);
+  if (save.phase !== "FREE_AGENCY") return { message: "自由市场已关闭" };
+  const bids = activeBids(ps, save);
+  const others = bids.filter(item => item.id !== bid.id && item.expiresOn > save.currentDate);
+  if (action === null) {
+    const existing = bids.find(item => item.playerId === bid.playerId && item.expiresOn > save.currentDate);
+    if (existing) return { message: "该球员已有竞价，请继续当前轮次", bid: existing };
+  }
+  if (action === "withdraw") {
+    saveBids(save, others);
+    return { message: "已撤回报价" };
+  }
+  const player = db.select().from(playersT).where(eq(playersT.id, `${save.id}:${bid.playerId}`)).get();
+  if (!player || player.status !== "FREE_AGENT" || player.teamId || listOfferSheets(save.id).some(sheet => sheet.playerId === player.id)) {
+    if (action) saveBids(save, others);
+    return { message: "球员已签约或正在等待匹配报价单" };
+  }
+  if ((ps[`waived:${save.season}`] as string[] | undefined)?.includes(bid.playerId)) return { message: "本赛季裁掉的球员不可回签" };
+  const user = toTradeTeam(save.id, stripId(String(ps.userTeamId)));
+  const max = maxContractValue(player.yearsPro, 1, save.season).firstYear;
+  if (!Number.isInteger(bid.years) || bid.years < 1 || bid.years > CBA.maxContractYears || bid.salary > max || (bid.teamOption && bid.years < 2)) {
+    return { message: `合同年限或金额不合法，顶薪 ${max}M，选项合同至少两年` };
+  }
+  const previous = { ...bid };
+  if (action === "raise") {
+    const cap = capSnapshot(user.players, user.players.length, user.deadMoney, save.season);
+    const { mle, bae } = faLimits(ps, save.season, String(ps.userTeamId), cap);
+    const budget = player.lastTeamId === ps.userTeamId ? max : Math.max(cap.capSpace, bid.years <= 4 ? mle : 0, bid.years <= 2 ? bae : 0);
+    bid.salary = round2(Math.min(max, budget, Math.max(bid.salary * 1.08, bid.rivalSalary * 1.02)));
+    if (bid.salary <= previous.salary && signingRoom(save, ps, user, player, previous.years, previous.salary).ok) {
+      return { message: "报价已达可用上限", bid: previous };
+    }
+  } else if (action === "option") {
+    if (bid.years < 2 || bid.playerOption) return { message: "球员选项至少需要两年且只能添加一次", bid: previous };
+    bid.playerOption = true;
+    bid.teamOption = false;
+  } else if (action === "core") {
+    if (bid.core) return { message: "已承诺首发及核心球权", bid: previous };
+    bid.core = true;
+  } else if (action !== null && action !== "hold") {
+    return { message: "无效竞价操作", bid: previous };
+  }
+  const room = signingRoom(save, ps, user, player, bid.years, bid.salary);
+  if (!room.ok) {
+    if (action) saveBids(save, others);
+    return { message: room.reason };
+  }
+  if (action) bid.round++;
+  const rival = bestRival(save, ps, player, bid);
+  bid.rival = rival?.team.abbr ?? null;
+  bid.rivalSalary = rival?.salary ?? 0;
+  const option = bid.teamOption ? "TO" : null;
+  const result = assessFaOffer(save, user, player, bid.years, bid.salary, bid.playerOption ? "PO" : option, bid.core, !!rival);
+  bid.leading = result.accept && (!rival || result.score >= rival.score);
+  if (bid.round < 3) {
+    saveBids(save, [...others, bid]);
+    return { message: `${player.name} 第 ${bid.round} 轮，意愿 ${result.interest}/100。${result.blockers.join("；")}`, bid };
+  }
+  saveBids(save, others);
+  if (rival && !bid.leading) {
+    const fullId = `${save.id}:${rival.team.id}`;
+    const message = `${rival.team.abbr} 以 ${rival.salary}M × ${rival.years} 年截胡 ${player.name}`;
+    if (isRestrictedFa(player) && player.lastTeamId === ps.userTeamId) {
+      const sheet: FaOfferSheet = { mechanism: rival.mechanism, id: `sheet:${bid.id}`, playerId: player.id, fromTeamId: fullId, salary: rival.salary, years: rival.years, expiresOn: isoAddDays(save.currentDate, 3) };
+      const phaseState = { ...getPhaseState(save.id), [`offerSheets:${save.season}`]: [...listOfferSheets(save.id), sheet] };
+      db.update(saves).set({ phaseState: phaseState as never }).where(eq(saves.id, save.id)).run();
+      logEvent(save.id, "FA", message + "，3 天内可匹配", { sheetId: sheet.id });
+      return { message: message + "，3 天内可匹配报价单" };
+    }
+    signMarketPlayer(db, save.season, fullId, player, rival.salary, rival.years);
+    consumeFaException(save, fullId, rival.mechanism);
+    recomputeTeamRoles(db, save.id, fullId);
+    logEvent(save.id, "FA", message, { playerId: player.id, teamId: fullId });
+    return { message };
+  }
+  const signed = applyFaOffer(save.id, bid.playerId, bid.years, bid.salary, option, false, bid);
+  if (!signed.accepted) return { message: signed.reason ?? "球员拒绝报价" };
+  const terms = [room.reason, bid.playerOption && "末年球员选项", bid.teamOption && "末年球队选项", bid.core && "首发核心"];
+  return { message: `签约成功：${player.name} ${bid.salary}M × ${bid.years} 年，${terms.filter(Boolean).join("，")}` };
+}
+
+export interface FaBid {
+  id: string;
+  playerId: string;
+  round: number;
+  years: number;
+  salary: number;
+  playerOption: boolean;
+  teamOption: boolean;
+  core: boolean;
+  rival: string | null;
+  rivalSalary: number;
+  leading: boolean;
+  expiresOn: string;
+}
+
+type BidAction = "raise" | "option" | "core" | "hold" | "withdraw";
+type BidResult = { message: string; bid?: FaBid };
+
+export function getFaMarket(saveId: string): { mle: number; bae: number; bids: FaBid[] } {
+  const save = gmSave(saveId);
+  if (save.phase !== "FREE_AGENCY") return { mle: 0, bae: 0, bids: [] };
+  const ps = getPhaseState(saveId);
+  const team = toTradeTeam(saveId, stripId(String(ps.userTeamId)));
+  const cap = capSnapshot(team.players, team.players.length, team.deadMoney, save.season);
+  const limits = faLimits(ps, save.season, String(ps.userTeamId), cap);
+  return { ...limits, bids: activeBids(ps, save).filter(bid => bid.expiresOn > save.currentDate) };
+}
+
+export function openFaBid(saveId: string, playerId: string, years: number, salary: number, option: "TO" | null = null): BidResult {
+  return getDb().transaction(() => {
+    const save = gmSave(saveId);
+    if (option !== null && option !== "TO") return { message: "签约选项只支持 TO" };
+    if (!Number.isFinite(salary) || salary < seasonMoney(save.season).minimumSalary) return { message: "报价须为不低于联盟底薪的有效年薪" };
+    const bid: FaBid = {
+      id: uuid().slice(0, 12), playerId, years, salary: round2(salary), round: 1,
+      playerOption: false, teamOption: option === "TO", core: false,
+      rival: null, rivalSalary: 0, leading: false, expiresOn: isoAddDays(save.currentDate, 3),
+    };
+    return playFaRound(save, bid, null);
+  });
+}
+
+export function respondFaBid(saveId: string, id: string, round: number, action: BidAction): BidResult {
+  return getDb().transaction(() => {
+    const save = gmSave(saveId);
+    const bid = activeBids(getPhaseState(saveId), save).find(item => item.id === id);
+    if (!bid || bid.round !== round || bid.expiresOn <= save.currentDate) return { message: "竞价已过期或该轮已处理" };
+    return playFaRound(save, bid, action);
+  });
+}
+
 export interface FaOfferResult {
   accepted: boolean;
+  mechanism?: SigningMechanism;
   interest: number;
   reason?: string;
   reasons?: string[];
@@ -3230,7 +3594,7 @@ export interface FaOfferResult {
 }
 
 export function submitFaOffer(saveId: string, playerId: string, years: number, avgSalary: number, option: "TO" | null = null) {
-  return applyFaOffer(saveId, playerId, years, avgSalary, option, false);
+  return getDb().transaction(() => applyFaOffer(saveId, playerId, years, avgSalary, option, false));
 }
 
 export function previewFaOffer(saveId: string, playerId: string, years: number, avgSalary: number, option: "TO" | null = null,
@@ -3245,7 +3609,8 @@ export function previewFaOffer(saveId: string, playerId: string, years: number, 
   const team = toTradeTeam(saveId, stripId(getPhaseState(saveId).userTeamId as string));
   const money = seasonMoney(save.season);
   const cap = capSnapshot(team.players.map((p) => ({ contract: p.contract })), team.players.length, team.deadMoney ?? 0, save.season);
-  const ceilings = [...new Set([maxSalary, cap.capSpace, money.midLevelException, money.minimumSalary])]
+  const { mle, bae } = getFaMarket(saveId);
+  const ceilings = [...new Set([maxSalary, cap.capSpace, mle, bae, money.minimumSalary])]
     .filter((salary) => salary >= money.minimumSalary && salary <= maxSalary).sort((a, b) => b - a);
   let alternative: { years: number; avgSalary: number; option: "TO" | null; interest: number } | null = null;
   for (let term = option ? 2 : 1; term <= maxYears; term++) {
@@ -3270,7 +3635,7 @@ export function previewFaOffer(saveId: string, playerId: string, years: number, 
     guidance: alternative ? "预算内存在可接受方案，预演不会签约" : "当前年限、预算与选项条件下没有可接受方案；不要自行放宽条件" };
 }
 
-function applyFaOffer(saveId: string, playerId: string, years: number, avgSalary: number, option: "TO" | null, preview: boolean): FaOfferResult {
+function applyFaOffer(saveId: string, playerId: string, years: number, avgSalary: number, option: "TO" | null, preview: boolean, bid?: FaBid): FaOfferResult {
   if (!Number.isInteger(years) || years < 1 || years > CBA.maxContractYears || !Number.isFinite(avgSalary) || avgSalary < 0) {
     throw new EngineError("CONTRACT", "需要合法的合同年限和年薪");
   }
@@ -3348,7 +3713,12 @@ function applyFaOffer(saveId: string, playerId: string, years: number, avgSalary
     return { accepted: true as const, interest, reasons: ["赛季中底薪签约（剩余赛季）"] };
   }
 
-  const rosterAfter = team.players.length + 1;
+  if (!preview && !bid && activeBids(ps, save).some(item => item.playerId === playerId && item.expiresOn > save.currentDate)) {
+    return { accepted: false, reason: "该球员正在竞价，请先处理当前报价", interest: 0 };
+  }
+  if (listOfferSheets(saveId).some(sheet => sheet.playerId === player.id)) {
+    return { accepted: false, reason: "该球员已有受限报价单，请先处理匹配权", interest: 0 };
+  }
 
   // CBA contract bounds: nothing below the league minimum, nothing above the
   // player's service-tier max. Sub-minimum deals are free money; over-max is
@@ -3358,38 +3728,16 @@ function applyFaOffer(saveId: string, playerId: string, years: number, avgSalary
     return { accepted: false as const, reason: `报价低于联盟底薪 ${money.minimumSalary.toFixed(2)}M`, interest: 0 };
   }
   const playerMax = maxContractValue(player.yearsPro, 1, save.season).firstYear;
-  if (avgSalary > playerMax + 0.01) {
+  if (avgSalary > playerMax) {
     return { accepted: false as const, reason: `报价超过顶薪上限 ${playerMax.toFixed(2)}M/年`, interest: 0 };
   }
   // Bird rights: re-signing a player who finished his contract with us is
   // allowed over the cap (and aprons), up to his max-contract tier. Roster
   // size limits still apply.
   const isBird = player.lastTeamId === `${saveId}:${userShort}`;
-  const mleKey = `mleUsed:${save.season}`;
-  const mleUsed = !!ps[mleKey];
-  const afford: { ok: boolean; reason: string; mechanism: "SPACE" | "MINIMUM" | "MLE" | "NONE" } = isBird
-    ? rosterAfter > CBA.offseasonRosterMax
-      ? { ok: false, reason: `签约后人数超过休赛期上限 ${CBA.offseasonRosterMax}`, mechanism: "NONE" }
-      : avgSalary <= maxContractValue(player.yearsPro, 1, save.season).firstYear
-        ? { ok: true, reason: "使用鸟权续约（超帽签下自家自由球员）", mechanism: "SPACE" }
-        : { ok: false, reason: `鸟权续约上限为顶薪 ${maxContractValue(player.yearsPro, 1, save.season).firstYear.toFixed(1)}M/年`, mechanism: "NONE" }
-    : canAfford(team, avgSalary, rosterAfter, team.deadMoney ?? 0, mleUsed, save.season);
-
-  // AI competition
-  const faPlayer = {
-    id: player.id,
-    name: player.name,
-    position: player.position,
-    age: player.age,
-    ratings: { overall: player.ratings.overall, potential: player.ratings.potential },
-    status: "FREE_AGENT" as const,
-    askingSalary: askingSalaryFor(player.contract, player.yearsPro, player.ratings.overall, player.age, save.season),
-    askingYears: Math.max(1, Math.min(4, player.age >= 32 ? 2 : 4)),
-    contract: player.contract,
-  };
-  const competition = aiCompetitionLevel(faPlayer, save.seed, save.season);
-  // 盐值不含时间：同一存档+种子+同一报价必须得到同一结果（回放确定性）
-  const evalResult = evaluateOffer(faPlayer, { years, avgSalary, option }, team, save.seed, `fa:${save.season}:${playerId}`, competition, save.season, isBird);
+  const afford = signingRoom(save, ps, team, player, years, avgSalary);
+  const contractOption = bid?.playerOption ? "PO" : option;
+  const evalResult = assessFaOffer(save, team, player, years, avgSalary, contractOption, bid?.core, bid ? !!bid.rival : undefined);
 
   const recordOffer = (status: "ACCEPTED" | "REJECTED", note?: string) =>
     !preview && db
@@ -3404,10 +3752,10 @@ function applyFaOffer(saveId: string, playerId: string, years: number, avgSalary
   if (!evalResult.accept) {
     recordOffer("REJECTED", evalResult.reasons.join("；").slice(0, 200));
     if (!preview) logEvent(saveId, "FA", `报价被拒：${player.name}（${avgSalary.toFixed(1)}M × ${years} 年，兴趣度 ${evalResult.interest}/100）`, { playerId, years, avgSalary, reasons: evalResult.reasons });
-    return { accepted: false, reason: evalResult.blockers.join("；"), reasons: evalResult.reasons, interest: evalResult.interest, minimumYears: evalResult.minimumYears, requiredInterest: evalResult.requiredInterest };
+    return { accepted: false, mechanism: afford.mechanism, reason: evalResult.blockers.join("；"), reasons: evalResult.reasons, interest: evalResult.interest, minimumYears: evalResult.minimumYears, requiredInterest: evalResult.requiredInterest };
   }
 
-  if (preview) return { accepted: true, interest: evalResult.interest, reasons: evalResult.reasons,
+  if (preview) return { accepted: true, mechanism: afford.mechanism, interest: evalResult.interest, reasons: evalResult.reasons,
     minimumYears: evalResult.minimumYears, requiredInterest: evalResult.requiredInterest,
     restricted: isRestrictedFa(player) && player.lastTeamId !== userTeamId };
 
@@ -3417,7 +3765,7 @@ function applyFaOffer(saveId: string, playerId: string, years: number, avgSalary
   if (isRestrictedFa(player) && player.lastTeamId && player.lastTeamId !== `${saveId}:${userShort}`) {
     const matchProb = player.ratings.overall >= 85 ? 0.85 : player.ratings.overall >= 75 ? 0.7 : 0.5;
     const rfaRng = rngFor(save.seed, `rfa-match:${save.season}:${playerId}`);
-    if (rfaRng.chance(matchProb)) {
+    if (rfaRng.chance(matchProb) && toTradeTeam(saveId, stripId(player.lastTeamId)).players.length < CBA.offseasonRosterMax) {
       const inc = player.lastTeamId;
       db.update(playersT)
         .set({
@@ -3427,9 +3775,9 @@ function applyFaOffer(saveId: string, playerId: string, years: number, avgSalary
           contract: {
             type: avgSalary >= money.salaryCap * 0.28 ? "MAX" : "VETERAN",
             years: Array.from({ length: years }, (_, i) => ({ season: save.season + i, salary: Math.round(avgSalary * 100) / 100 })),
-            birdRights: false,
+            birdRights: true,
             noTrade: false,
-            option,
+            option: contractOption,
             signedSeason: save.season,
           },
         })
@@ -3453,9 +3801,9 @@ function applyFaOffer(saveId: string, playerId: string, years: number, avgSalary
         contract: {
           type: avgSalary >= money.salaryCap * 0.28 ? "MAX" : "VETERAN",
           years: Array.from({ length: years }, (_, i) => ({ season: save.season + i, salary: Math.round(avgSalary * 100) / 100 })),
-          birdRights: false,
+          birdRights: isBird,
           noTrade: false,
-          option,
+          option: contractOption,
           signedSeason: save.season,
         },
       })
@@ -3465,15 +3813,10 @@ function applyFaOffer(saveId: string, playerId: string, years: number, avgSalary
     // star shouldn't sit behind the rotation players he replaced.
     recomputeTeamRoles(tx, saveId, `${saveId}:${userShort}`);
   });
-  // Consume the team's one mid-level exception when this signing used it.
-  // Minimum/cap-space/Bird signings don't touch it.
-  if (!isBird && afford.mechanism === "MLE") {
-    db.update(saves)
-      .set({ phaseState: { ...getPhaseState(saveId), [mleKey]: true } as never, updatedAt: now() })
-      .where(eq(saves.id, saveId))
-      .run();
-  }
-  logEvent(saveId, "FA", `签约成功：${player.name} ${avgSalary.toFixed(1)}M × ${years} 年${option ? "（末年球队选项）" : ""}`, { playerId, years, avgSalary, reasons: evalResult.reasons });
+  consumeFaException(save, `${saveId}:${userShort}`, afford.mechanism);
+  if (bid?.core) commitCoreRole(saveId, team, playerId);
+  const extras = [contractOption === "PO" ? "末年球员选项" : option ? "末年球队选项" : "", bid?.core ? "首发及核心球权" : ""].filter(Boolean);
+  logEvent(saveId, "FA", `签约成功：${player.name} ${avgSalary.toFixed(1)}M × ${years} 年（${[afford.reason, ...extras].join("，")}）`, { playerId, years, avgSalary, reasons: evalResult.reasons });
   return { accepted: true as const, interest: evalResult.interest, reasons: evalResult.reasons };
 }
 
@@ -3809,13 +4152,13 @@ export function respondOfferSheet(saveId: string, sheetId: string, match: boolea
   const ps = getPhaseState(saveId);
   const sheets = [...((ps[sheetKey] as FaOfferSheet[] | undefined) ?? [])];
   const sheet = sheets.find((s) => s.id === sheetId);
-  if (!sheet) throw new EngineError("NO_SHEET", "报价单不存在或已处理");
+  if (!sheet || save.phase !== "FREE_AGENCY" || save.currentDate >= sheet.expiresOn) throw new EngineError("NO_SHEET", "报价单不存在或已处理");
   const userFull = (ps.userTeamId as string | undefined) ?? null;
   const player = db.select().from(playersT).where(eq(playersT.id, sheet.playerId)).get();
-  if (!player) throw new EngineError("NO_PLAYER", "球员不存在");
-  const money = seasonMoney(save.season);
+  if (!player || player.status !== "FREE_AGENT" || player.lastTeamId !== userFull) throw new EngineError("NOT_FA", "球员已不在受限自由市场");
 
   const targetTeam = match ? userFull : sheet.fromTeamId;
+  if (!targetTeam) throw new EngineError("NO_TEAM", "球队不存在");
   if (match && userFull) {
     const rosterCount = db.select().from(playersT).where(and(eq(playersT.saveId, saveId), eq(playersT.teamId, userFull))).all()
       .filter((p) => p.status === "ACTIVE" || p.status === "INJURED").length;
@@ -3824,23 +4167,9 @@ export function respondOfferSheet(saveId: string, sheetId: string, match: boolea
     }
   }
   db.transaction((tx) => {
-    tx.update(playersT)
-      .set({
-        teamId: targetTeam,
-        lastTeamId: targetTeam,
-        status: "ACTIVE",
-        role: "BENCH",
-        contract: {
-          type: sheet.salary >= money.salaryCap * 0.28 ? "MAX" : "VETERAN",
-          years: Array.from({ length: sheet.years }, (_, i) => ({ season: save.season + i, salary: sheet.salary })),
-          birdRights: false,
-          noTrade: false,
-          option: null,
-          signedSeason: save.season,
-        },
-      })
-      .where(eq(playersT.id, sheet.playerId))
-      .run();
+    signMarketPlayer(tx, save.season, targetTeam, player, sheet.salary, sheet.years);
+    if (!match) consumeFaException(save, targetTeam, sheet.mechanism);
+    recomputeTeamRoles(tx, saveId, targetTeam);
     sheets.splice(sheets.indexOf(sheet), 1);
     tx.update(saves).set({ phaseState: { ...getPhaseState(saveId), [sheetKey]: sheets } as never, updatedAt: now() }).where(eq(saves.id, saveId)).run();
   });
@@ -3859,7 +4188,7 @@ export function listOfferSheets(saveId: string): FaOfferSheet[] {
  * stored in phaseState.rotation[teamShort]. Same validation the API route
  * enforces — starters must be owned, distinct, and available.
  */
-export function setRotation(saveId: string, teamShortId: string, starters: string[], minutes?: Record<string, number>) {
+export function setRotation(saveId: string, teamShortId: string, starters: string[], minutes?: Record<string, number>, newCore?: string) {
   const db = getDb();
   const save = getSave(saveId);
   if (!save) throw new EngineError("NO_SAVE", "存档不存在");
@@ -3879,8 +4208,11 @@ export function setRotation(saveId: string, teamShortId: string, starters: strin
     }
   }
   const ps = getPhaseState(saveId);
-  const rotation = { ...((ps.rotation as Record<string, unknown>) ?? {}) };
-  rotation[teamShort] = { starters, minutes: minutes ?? {} };
+  const rotation = { ...(ps.rotation as LeagueState["rotation"]) };
+  const cores = new Set(rotation[teamShort]?.coreIds);
+  if (newCore) cores.add(newCore);
+  const coreIds = starters.filter(id => cores.has(id));
+  rotation[teamShort] = { starters, minutes: minutes ?? {}, ...(coreIds.length ? { coreIds } : {}) };
   db.update(saves).set({ phaseState: { ...ps, rotation } as never, updatedAt: now() }).where(eq(saves.id, saveId)).run();
   const nameOf = (pid: string) => byShort.get(pid)?.name ?? pid;
   logEvent(saveId, "SYSTEM", `更新轮换：${teamShort} 首发 ${starters.map(nameOf).join("、")}`, { teamId: teamShort });

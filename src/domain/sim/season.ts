@@ -3,7 +3,8 @@
 
 import { rngFor } from "../rng";
 import { createDevelopmentProfile } from "../development";
-import { simulateGame, type SimPlayer, type RotationConfig } from "./game";
+import { buildRotation, simulateGame, type SimPlayer, type RotationConfig } from "./game";
+import { schemeBonus, type Scheme, type LoadMode } from "../coaching";
 import { computeChemistry } from "../chemistry";
 import type { BoxScoreJson, SeasonPhase, GameType, Contract, DevelopmentState, GmTactics } from "../types";
 
@@ -92,6 +93,12 @@ export interface LeagueState {
   /** Manager-set rotation per team id (starters + minute targets). Optional: absent = auto rotation. */
   rotation?: Record<string, RotationConfig>;
   tactics?: Record<string, GmTactics>;
+  coaching?: {
+    teamId: string;
+    scheme: Scheme | null;
+    loads: Record<string, LoadMode>;
+    reserve: Record<string, number>;
+  };
   /** When true, no new injuries are generated (existing ones still heal). */
   injuriesDisabled?: boolean;
 }
@@ -282,13 +289,43 @@ export function advanceDay(state: LeagueState): DayReport {
   return report;
 }
 
+function gameRoster(state: LeagueState, teamId: string, date: string) {
+  const roster = state.players.filter(p => p.teamId === teamId && (p.status === "ACTIVE" || p.status === "INJURED"));
+  const previous = isoAddDays(date, -1);
+  const backToBack = state.games.some(g => g.status === "FINAL" && g.date === previous && (g.homeTeamId === teamId || g.awayTeamId === teamId));
+  const coach = state.coaching?.teamId === teamId ? state.coaching : undefined;
+  const team = {
+    id: teamId, name: state.teams.find(t => t.id === teamId)!.name,
+    players: roster.map(toSimPlayer), config: state.rotation?.[teamId] ?? null,
+    tactics: state.tactics?.[teamId], scheme: coach?.scheme, loads: coach?.loads,
+  };
+  return { roster, team, backToBack };
+}
+
+export function forecastMinutes(state: LeagueState, teamId: string): Record<string, number> {
+  const next = state.games.filter(g => g.status === "SCHEDULED" && (g.homeTeamId === teamId || g.awayTeamId === teamId))
+    .sort((a, b) => a.date.localeCompare(b.date))[0];
+  const date = next?.date ?? state.currentDate;
+  // Project rest and injury recovery on copies. Previewing must never advance the save.
+  const projection = { ...state, players: structuredClone(state.players.filter(p => p.teamId === teamId)) };
+  while (projection.currentDate < date) {
+    tickDaily(projection, { date: projection.currentDate, gamesPlayed: 0, results: [], injuries: [], notes: [] });
+    projection.currentDate = isoAddDays(projection.currentDate, 1);
+  }
+  const { team, backToBack } = gameRoster(projection, teamId, date);
+  team.config = structuredClone(team.config);
+  const minutes = Object.fromEntries(team.players.map(p => [p.id, 0]));
+  const playoff = next ? next.type === "PLAYOFF" : state.phase === "PLAYOFFS";
+  const slots = buildRotation(team, rngFor(state.seed, "forecast"), { backToBack, playoff });
+  for (const slot of slots) minutes[slot.player.id] = slot.plan;
+  return minutes;
+}
+
 function simAndApply(state: LeagueState, g: LeagueGame, report: DayReport) {
   const home = state.teams.find((t) => t.id === g.homeTeamId)!;
   const away = state.teams.find((t) => t.id === g.awayTeamId)!;
-  const homePlayers = state.players.filter((p) => p.teamId === home.id && (p.status === "ACTIVE" || p.status === "INJURED"));
-  const awayPlayers = state.players.filter((p) => p.teamId === away.id && (p.status === "ACTIVE" || p.status === "INJURED"));
-  const backToBackHome = state.games.some((x) => x.status === "FINAL" && x.date === isoAddDays(state.currentDate, -1) && (x.homeTeamId === home.id || x.awayTeamId === home.id));
-  const backToBackAway = state.games.some((x) => x.status === "FINAL" && x.date === isoAddDays(state.currentDate, -1) && (x.homeTeamId === away.id || x.awayTeamId === away.id));
+  const { team: homeTeam, roster: homePlayers, backToBack: backToBackHome } = gameRoster(state, home.id, g.date);
+  const { team: awayTeam, roster: awayPlayers, backToBack: backToBackAway } = gameRoster(state, away.id, g.date);
   // Roster chemistry feeds the sim: fit/continuity/mood move team efficiency,
   // so a churned roster underperforms its ratings for a while.
   const chemCtx = { season: state.season, gamesPlayed: home.wins + home.losses, lastSeasonWins: null };
@@ -307,9 +344,13 @@ function simAndApply(state: LeagueState, g: LeagueGame, report: DayReport) {
   // comes out too narrow vs. reality.
   const weekNo = Math.floor(Date.parse(g.date) / (7 * 86400000));
   const formOf = (teamId: string) => rngFor(state.seed, `form:${state.season}:${weekNo}:${teamId}`).float(-1, 1);
+  function chemistry(players: LeaguePlayer[], scheme?: Scheme | null) {
+    const base = computeChemistry(players.map(toChem), chemCtx).overall;
+    return base + schemeBonus(scheme ?? null, players, base);
+  }
   const result = simulateGame(
-    { id: home.id, name: home.name, players: homePlayers.map(toSimPlayer), config: state.rotation?.[home.id] ?? null, tactics: state.tactics?.[home.id], chemistry: computeChemistry(homePlayers.map(toChem), chemCtx).overall, form: formOf(home.id) },
-    { id: away.id, name: away.name, players: awayPlayers.map(toSimPlayer), config: state.rotation?.[away.id] ?? null, tactics: state.tactics?.[away.id], chemistry: computeChemistry(awayPlayers.map(toChem), chemCtx).overall, form: formOf(away.id) },
+    { ...homeTeam, chemistry: chemistry(homePlayers, homeTeam.scheme), form: formOf(home.id) },
+    { ...awayTeam, chemistry: chemistry(awayPlayers, awayTeam.scheme), form: formOf(away.id) },
     {
       seed: state.seed,
       salt: `game:${g.id}:${g.date}`,
@@ -335,6 +376,8 @@ function simAndApply(state: LeagueState, g: LeagueGame, report: DayReport) {
     }
   }
 
+  const coach = state.coaching;
+  const loadOf = (p: LeaguePlayer) => coach && coach.teamId === p.teamId ? coach.loads[p.id] : undefined;
   // Apply box to player season stats.
   const byId = new Map(state.players.map((p) => [p.id, p]));
   for (const l of [...result.box.home, ...result.box.away]) {
@@ -360,7 +403,23 @@ function simAndApply(state: LeagueState, g: LeagueGame, report: DayReport) {
     s.ftm += l.ftm;
     s.fta += l.fta;
     p.lastGameDate = g.date;
-    p.stamina = Math.max(0.45, p.stamina - l.mp / 600);
+    const mode = loadOf(p);
+    const reserve = g.type === "PLAYOFF" && p.teamId === coach?.teamId ? coach.reserve[p.id] ?? 0 : 0;
+    const intensity = mode === "push" ? 1.25 : mode === "manage" && g.type === "REGULAR" ? 0.8 : 1;
+    p.stamina = Math.max(0.45, p.stamina - l.mp / 600 * intensity * (1 - reserve));
+  }
+
+  // Bank up to 15% lower playoff fatigue, or carry the cost of a heavy regular season.
+  if (coach && g.type === "REGULAR" && (coach.teamId === home.id || coach.teamId === away.id)) {
+    const roster = coach.teamId === home.id ? homePlayers : awayPlayers;
+    const lines = coach.teamId === home.id ? result.box.home : result.box.away;
+    for (const p of roster) {
+      const mode = coach.loads[p.id];
+      if (p.status !== "ACTIVE" || !mode || mode === "normal") continue;
+      const minutes = lines.find(line => line.playerId === p.id)?.mp ?? 0;
+      const change = mode === "push" ? -minutes / 18000 : Math.max(0, 40 - minutes) / 8000;
+      coach.reserve[p.id] = Math.max(-0.15, Math.min(0.15, (coach.reserve[p.id] ?? 0) + change));
+    }
   }
 
   // Injuries: per team per game, weighted by minutes, age — and fatigue
@@ -368,9 +427,14 @@ function simAndApply(state: LeagueState, g: LeagueGame, report: DayReport) {
   const injRng = rngFor(state.seed, `injury:${g.id}`);
   for (const teamPlayers of state.injuriesDisabled ? [] : [homePlayers, awayPlayers]) {
     if (!injRng.chance(0.16)) continue;
-    const candidates = teamPlayers.filter((p) => p.status === "ACTIVE");
+    const seven = coach?.scheme === "seven" && coach.teamId === teamPlayers[0]?.teamId;
+    const candidates = teamPlayers.filter(p => p.status === "ACTIVE" && (p.lastGameDate === g.date || (!seven && !loadOf(p))));
     if (!candidates.length) continue;
-    const victim = injRng.weighted(candidates, (p) => (p.age / 26) * Math.pow(Math.max(20, p.ratings.overall) / 55, 1.5) * (1.5 - 0.5 * p.stamina));
+    const victim = injRng.weighted(candidates, (p) => {
+      const mode = loadOf(p);
+      const risk = mode === "push" ? 1.65 : mode === "manage" && g.type === "REGULAR" ? 0.55 : 1;
+      return (p.age / 26) * Math.pow(Math.max(20, p.ratings.overall) / 55, 1.5) * (1.5 - 0.5 * p.stamina) * risk;
+    });
     const roll = injRng.next();
     const severity = roll < 0.68 ? "MINOR" : roll < 0.92 ? "MODERATE" : "SEVERE";
     const weeks = severity === "MINOR" ? injRng.int(1, 2) : severity === "MODERATE" ? injRng.int(3, 6) : injRng.int(7, 14);

@@ -15,6 +15,7 @@ const required = [
   "src/telegram/cards/index.ts",
   "src/telegram/cards/clutch.ts",
   "src/telegram/cards/dynasty.ts",
+  "src/telegram/cards/front-office.ts",
   "src/telegram/cards/fonts/BarlowCondensed-BlackItalic.ttf",
   "src/telegram/cards/fonts/BarlowSemiCondensed-Bold.ttf",
   "src/telegram/cards/fonts/NotoSansSC-650.ttf",

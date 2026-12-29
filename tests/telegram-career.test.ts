@@ -37,9 +37,7 @@ afterEach(() => {
 
 /** Exercise the production update and multipart paths. Only the network boundary is simulated. */
 class PrivateChat {
-  readonly game = new TelegramGame({
-    statePath: path.join(fs.mkdtempSync(path.join(os.tmpdir(), "gm-chat-")), "state.json"), seed: 42,
-  });
+  readonly game: TelegramGame;
   update = 0;
   messageId = 0;
   text = "";
@@ -51,7 +49,10 @@ class PrivateChat {
   fail = new Set<string>();
   readonly bot: TelegramBot;
 
-  constructor(brokenRenderer = false) {
+  constructor(brokenRenderer = false, seed = 42) {
+    this.game = new TelegramGame({
+      statePath: path.join(fs.mkdtempSync(path.join(os.tmpdir(), "gm-chat-")), "state.json"), seed,
+    });
     this.bot = new TelegramBot({
       ownerId: "42", token: "offline", pollingTimeout: 5, statePath: this.game.statePath,
       modelKeyFile: this.game.statePath + ".missing",
@@ -157,6 +158,7 @@ it("splits long media captions on both upload paths and keeps actions on the fin
   const bot = new PrivateChat();
   await bot.send("/new OKC");
   const panel = bot.game.play({ kind: "read", query: "status" });
+  const frontOffice = bot.game.play({ kind: "read", query: "cap" });
   const play = vi.spyOn(bot.game, "play");
   const contents = [
     "中".repeat(1023), "中".repeat(1024), "中".repeat(1025),
@@ -166,7 +168,7 @@ it("splits long media captions on both upload paths and keeps actions on the fin
   ];
   for (const edit of [false, true]) {
     for (const content of contents) {
-      const screen: Screen = { ...panel, text: content, caption: edit ? content : undefined };
+      const screen: Screen = { ...panel, card: edit ? frontOffice.card : panel.card, text: content, caption: edit ? content : undefined };
       play.mockReturnValue(panel);
       if (edit) await bot.send("/status");
       play.mockReturnValueOnce(screen);
@@ -184,6 +186,114 @@ it("splits long media captions on both upload paths and keeps actions on the fin
       expect(play).toHaveBeenLastCalledWith({ kind: "read", query: "roster", page: 0 });
     }
   }
+});
+
+it("routes coaching and scouting offline with bounded action tokens and masks scouting data until a workout", async () => {
+  const bot = new PrivateChat();
+  await bot.send("/new GSW");
+  await bot.send("让库里背靠背轮休");
+  const curry = bot.game.snapshot().roster.find(p => p.name === "Stephen Curry")!;
+  expect(bot.game.snapshot().coaching.loads[curry.id]).toBe("manage");
+  await bot.send("切到五小跑轰");
+  expect(bot.card).toMatchObject({ kind: "rotation_chemistry", scheme: "七秒跑轰" });
+  await bot.click(/五外空间/);
+  await bot.click(/Stephen Curry/);
+  await bot.click(/全力冲刺/);
+  expect(bot.game.snapshot().coaching.loads[curry.id]).toBe("push");
+  await bot.send("让库里背靠背轮休");
+  bot.game.service.advanceSim(bot.game.requireSaveId(), "WEEK");
+  await bot.send("让巴特勒全力冲刺");
+  expect(bot.card).toMatchObject({ kind: "rotation_chemistry", scheme: "五外空间" });
+  expect(bot.game.snapshot().coaching.loads).toMatchObject({ [curry.id]: "manage" });
+  expect(Object.values(bot.game.snapshot().coaching.loads)).toContain("push");
+  bot.capture("rotation_chemistry");
+  await bot.send("查薪资空间");
+  expect(bot.card?.kind).toBe("free_agency");
+  await bot.click(/球探报告/);
+  const rookie = bot.game.snapshot().prospects[0];
+  await bot.click(bot.keys.find(k => k.text.includes(rookie.name))!);
+  expect(bot.text).toContain(rookie.style);
+  expect(bot.text).not.toContain("OVR");
+  const workout = bot.key(/试训/);
+  await bot.click(workout);
+  await bot.click(workout);
+  expect(bot.game.snapshot().workouts).toBe(4);
+  await bot.send("试训 " + rookie.name);
+  expect(bot.game.snapshot().workouts).toBe(4);
+});
+
+it("revalidates draft-night packages at the live slot, including both directions and stale taps", async () => {
+  const bot = new PrivateChat();
+  await bot.send("/new OKC");
+  const { service } = bot.game;
+  const saveId = bot.game.requireSaveId();
+  const classOf = service.getScoutingBoard(saveId);
+  const player = classOf.prospects[0];
+  service.scoutProspect(saveId, player.id);
+  service.advanceSim(saveId, "SEASON");
+  const board = service.getScoutingBoard(saveId);
+  expect(board.year).toBe(classOf.year);
+  expect(board.remaining).toBe(4);
+  expect(board.prospects[0]).toMatchObject({ id: player.id, scouted: true });
+  await bot.send("/status");
+  await bot.click(/跳过揭晓/);
+  for (const direction of ["up", "down"]) {
+    const before = bot.game.snapshot();
+    const quote = before.packages.find(p => p.direction === direction)!;
+    expect(quote.parties[0].gives.length + quote.parties[0].receives.length).toBe(3);
+    expect(Buffer.byteLength(quote.id)).toBeGreaterThan(64);
+    await bot.click(direction === "up" ? /^向上/ : /^向下/);
+    expect(bot.text).toContain(quote.give);
+    expect(bot.text).toContain(quote.receive);
+    const confirm = bot.key(/^确认换签$/);
+    await bot.click(confirm);
+    const after = bot.game.snapshot();
+    for (const party of quote.parties) {
+      for (const asset of party.receives) expect(after.allPicks.find(p => p.id === asset.id)?.holderTeamId).toBe(party.teamId);
+    }
+    await bot.click(confirm);
+    expect(() => service.acceptDraftPackage(saveId, quote.id)).toThrow(/过期/);
+    expect(bot.game.snapshot().allPicks).toEqual(after.allPicks);
+    if (direction === "up") {
+      expect(after.draft!.myNextPick!).toBeLessThan(before.draft!.myNextPick!);
+      await bot.send("推进选秀");
+      expect(bot.game.snapshot().draft!.nextPick).toBe(after.draft!.myNextPick);
+    } else {
+      expect(after.draft!.myNextPick!).toBeGreaterThan(before.draft!.myNextPick!);
+      expect(after.draft!.order[before.draft!.nextPick! - 1].holderTeamId).toBe(quote.partner);
+    }
+  }
+  service.makeDraftPick(saveId, { simulateAll: true });
+  expect(service.getScoutingBoard(saveId).remaining).toBe(5);
+  expect(() => service.scoutProspect(saveId, player.id)).toThrow(/本届/);
+});
+
+it("hangs the Finals MVP jersey alongside the championship banner and carries the ceremony into the new season", async () => {
+  const bot = new PrivateChat(false, 49);
+  await bot.send("/new HOU");
+  const { service } = bot.game;
+  const saveId = bot.game.requireSaveId();
+  expect(service.advanceSim(saveId, "SEASON").champion).toBe("HOU");
+  await bot.send("/status");
+  await bot.click(/决定球衣退役/);
+  const legend = bot.game.snapshot().legends[0];
+  expect(legend.name).toBe(bot.game.snapshot().gm.history[0].fmvp);
+  await bot.click(/^退役 .*号$/);
+  expect(bot.card).toMatchObject({ kind: "ring_of_honor", titles: [2027], legends: [{ name: legend.name, retired: true }] });
+  bot.capture("ring_of_honor");
+  expect(() => service.honorPlayer(saveId, legend.id, false)).toThrow(/已处理/);
+  service.makeDraftPick(saveId, { simulateAll: true });
+  const upcoming = service.getScoutingBoard(saveId);
+  service.scoutProspect(saveId, upcoming.prospects[0].id);
+  service.setGmScheme(saveId, "grit");
+  service.startNewSeason(saveId);
+  await bot.send("名宿殿堂");
+  expect(bot.card).toMatchObject({ kind: "ring_of_honor", titles: [2027], legends: [{ number: legend.number, retired: true }] });
+  const next = bot.game.snapshot();
+  expect(next.workouts).toBe(4);
+  expect(next.prospects[0]).toMatchObject({ id: upcoming.prospects[0].id, scouted: true });
+  expect(next.coaching.scheme).toBe("grit");
+  expect(next.packages).toEqual([]);
 });
 
 it("plays a complete GM career through private messages and real Telegram button payloads", async () => {
@@ -310,7 +420,13 @@ it("plays a complete GM career through private messages and real Telegram button
   await bot.click(/顺位 · 挑人/);
   const rookie = snapshot().prospects[0];
   await bot.click(bot.keys.find((key) => key.text.includes(rookie.name))!);
-  expect(bot.text).toContain(rookie.scouting!.comparison);
+  expect(rookie).not.toHaveProperty("ratings");
+  expect(bot.text).not.toMatch(/模板|OVR|POT/);
+  await bot.click(/试训 · 消耗/);
+  const report = snapshot().prospects.find(p => p.id === rookie.id)!;
+  if (!report.scouted) throw new Error("试训未解锁球探报告");
+  expect(bot.text).toContain(report.scouting.comparison);
+  expect(bot.text).toContain(report.ratings.overall + " OVR");
   bot.capture("prospect");
   await bot.click(/顺位选中他/);
   expect(bot.text).toContain(rookie.name);
@@ -325,15 +441,25 @@ it("plays a complete GM career through private messages and real Telegram button
   }
   expect(snapshot().phase).toBe("FREE_AGENCY");
   const offseason = snapshot();
+  const offerSalary = (salary: number) => Math.ceil(salary * 135) / 100;
   const target = offseason.freeAgents.find((p) => {
     if (offseason.sheets.some((sheet) => sheet.playerId.endsWith(p.id))) return false;
-    const offer = bot.game.service.previewFaOffer(offseason.saveId, p.id, 1, p.salary, null);
+    const offer = bot.game.service.previewFaOffer(offseason.saveId, p.id, 3, offerSalary(p.salary), null);
     return offer.accepted && !offer.restricted;
   });
   expect(target).toBeDefined();
-  await bot.send(`预演 1 年 ${target!.salary}M 签下 ${target!.name}`);
-  await bot.click(/^确认签约$/);
-  expect(snapshot().roster.some((p) => p.id === target!.id)).toBe(true);
+  await bot.send(`签下${target!.name}`);
+  expect(snapshot().market.bids[0]).toMatchObject({ round: 1, playerId: target!.id });
+  await bot.send("退出竞价");
+  expect(snapshot().market.bids).toHaveLength(0);
+  await bot.send(`预演 3 年 ${offerSalary(target!.salary)}M 签下 ${target!.name}`);
+  await bot.click(/^参与竞价$/);
+  expect(snapshot().roster.some(p => p.id === target!.id)).toBe(false);
+  await bot.click(/^承诺战术核心$/);
+  expect(snapshot().market.bids[0]).toMatchObject({ round: 2, core: true });
+  bot.capture("free_agency");
+  await bot.click(/^给球员选项$/);
+  expect(snapshot().roster.some((p) => p.id === target!.id), bot.text).toBe(true);
   for (let i = 0; i < 12 && snapshot().phase === "FREE_AGENCY"; i++) {
     const s = snapshot();
     if (s.sheets.length || s.roster.some((p) => p.option)) {

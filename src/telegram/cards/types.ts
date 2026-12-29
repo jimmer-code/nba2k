@@ -116,4 +116,36 @@ export interface DynastyCard {
   championTitles: number[];
 }
 
-export type BroadcastCard = TeamCard | DecisionCard | PlayerCard | TradeCard | BracketCard | LotteryCard | ClutchCard | DynastyCard;
+export interface FreeAgencyCard {
+  kind: "free_agency";
+  team: string;
+  date: string;
+  salary: number;
+  cap: number;
+  tax: number;
+  firstApron: number;
+  secondApron: number;
+  exceptions: string[];
+  targets: { name: string; position: string; overall: number; price: number; status: string; leading?: boolean }[];
+}
+
+export interface RotationCard {
+  kind: "rotation_chemistry";
+  team: string;
+  date: string;
+  scheme: string;
+  chemistry: number;
+  bonus: number;
+  payroll: { name: string; amount: number }[];
+  rotation: { position: string; name: string; minutes: number; stamina: number; mode: string }[];
+}
+
+export interface HonorCard {
+  kind: "ring_of_honor";
+  team: string;
+  name: string;
+  titles: number[];
+  legends: { name: string; number: number; retired: boolean; reason: string; season: number }[];
+}
+
+export type BroadcastCard = FreeAgencyCard | RotationCard | HonorCard | TeamCard | DecisionCard | PlayerCard | TradeCard | BracketCard | LotteryCard | ClutchCard | DynastyCard;

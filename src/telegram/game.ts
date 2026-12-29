@@ -8,10 +8,10 @@ import { askingSalaryFor, extensionTerms } from "../domain/freeagency";
 import { assignStarters, placeIntoSlots } from "../domain/positions";
 import { CBA } from "../domain/salary";
 import type { LeagueState } from "../domain/sim/season";
-import type { PlayerRatings, ScoutingReport, SeasonStatLine } from "../domain/types";
+import type { PlayerRatings, SeasonStatLine } from "../domain/types";
 import type { AdvanceScope, TeamPlan, TelegramIntent } from "./intent";
-import { advise, planName } from "./assistant";
-import { dynastyCard, home, playerPage, readPage, signPage, detail, read, type Screen, type Button } from "./screens";
+import { advise, planName, signingOffer } from "./assistant";
+import { bidPage, loadPage, packagePage, dynastyCard, home, playerPage, readPage, signPage, detail, read, type Screen, type Button } from "./screens";
 import { matchReport } from "./matches";
 import { money, norm, resolvePlayer, shortId, TEAM_NAMES } from "./players";
 import { market, tradeDesk } from "./trade-desk";
@@ -36,7 +36,7 @@ export interface TelegramPlayer {
   option?: boolean;
   noTrade?: boolean;
   extension?: ReturnType<typeof extensionTerms>;
-  scouting?: ScoutingReport;
+  stamina: number;
   stats?: SeasonStatLine;
 }
 
@@ -54,14 +54,19 @@ export interface TelegramSnapshot {
   injuriesDisabled: boolean;
   gm: GmState;
   plan: TeamPlan;
-  mleUsed: boolean;
   cap: ReturnType<GameService["getTeamAssets"]>["cap"];
   roster: TelegramPlayer[];
   starters: TelegramPlayer[];
   minutes: Record<string, number>;
   picks: TelegramPick[];
   freeAgents: TelegramPlayer[];
-  prospects: TelegramPlayer[];
+  prospects: ReturnType<GameService["getScoutingBoard"]>["prospects"];
+  workouts: number;
+  draftYear: number;
+  packages: ReturnType<GameService["getDraftPackages"]>;
+  legends: ReturnType<GameService["getRingOfHonor"]>;
+  market: ReturnType<GameService["getFaMarket"]>;
+  coaching: ReturnType<GameService["getCoaching"]>;
   offers: ReturnType<GameService["listInboundOffers"]>;
   sheets: ReturnType<GameService["listOfferSheets"]>;
   events: { at: string; category: string; message: string }[];
@@ -97,7 +102,7 @@ function playerView(row: PlayerRow, season: number, teamId: string): TelegramPla
     salary, yearsLeft: row.contract.years.length, teamId: row.teamId ? shortId(row.teamId) : null,
     status: row.status, injured: (row.injury?.weeksRemaining ?? 0) > 0 || row.status === "INJURED",
     injury: row.injury ? `${row.injury.description} · ${row.injury.weeksRemaining} 周` : undefined,
-    morale: Math.round(row.satisfaction), bird: free && row.lastTeamId === teamId, noTrade: row.contract.noTrade,
+    stamina: Math.round(row.stamina * 100), morale: Math.round(row.satisfaction), bird: free && row.lastTeamId === teamId, noTrade: row.contract.noTrade,
   };
 }
 
@@ -225,10 +230,7 @@ export class TelegramGame {
     const strongest = (a: TelegramPlayer, b: TelegramPlayer) => b.overall - a.overall || a.name.localeCompare(b.name);
     roster.sort(strongest);
     freeAgents.sort(strongest);
-    const prospects = this.service.scoutUpcomingClass(saveId).map((p): TelegramPlayer => ({
-      id: p.id, name: p.name, position: p.position, age: p.age, overall: p.ratings.overall, potential: p.ratings.potential,
-      ratings: p.ratings, morale: 70, salary: 0, yearsLeft: 0, teamId: null, status: "PROSPECT", injured: false, scouting: p.scouting,
-    })).sort((a, b) => (b.potential ?? b.overall) - (a.potential ?? a.overall) || strongest(a, b));
+    const { prospects, remaining: workouts, year: draftYear } = this.service.getScoutingBoard(saveId);
     const rotation = (ps.rotation as LeagueState["rotation"])?.[abbr];
     const healthy = roster.filter((p) => !p.injured);
     const saved = placeIntoSlots(healthy, rotation?.starters ?? []);
@@ -242,12 +244,16 @@ export class TelegramGame {
       .where(and(eq(games.saveId, saveId), eq(games.season, save.season), eq(games.status, "FINAL"),
         or(eq(games.homeTeamId, teamId), eq(games.awayTeamId, teamId)))).orderBy(desc(games.date)).limit(10).all();
     const gm = this.service.getGmState(saveId);
+    const service = this.service;
+    let coaching: TelegramSnapshot["coaching"] | undefined;
     return {
       saveId, season: save.season, date: save.currentDate, phase: save.phase, godMode: save.godMode,
       team: { abbr, city: team.city, name: team.name, wins: team.wins, losses: team.losses,
         conference: team.conference === "EAST" ? "EAST" : "WEST", rank: standings.indexOf(team) + 1 },
       injuriesDisabled: ps.injuriesDisabled !== false, gm, plan: this.readState().plans?.[saveId] ?? gm.goal,
-      mleUsed: Boolean(ps[`mleUsed:${save.season}`]),
+      workouts, draftYear, packages: save.phase === "DRAFT" ? service.getDraftPackages(saveId) : [],
+      legends: service.getRingOfHonor(saveId), market: service.getFaMarket(saveId),
+      get coaching() { return coaching ??= service.getCoaching(saveId); },
       cap: this.service.getTeamAssets(saveId, abbr).cap, roster, starters, minutes: rotation?.minutes ?? {},
       picks: allPicks.filter((p) => p.holderTeamId === abbr), freeAgents, prospects,
       offers: this.service.listInboundOffers(saveId), sheets: this.service.listOfferSheets(saveId),
@@ -364,6 +370,29 @@ export class TelegramGame {
         const picks = selected.slice(-3).map((p) => `${p.round === 1 ? "首轮" : "次轮"}第 ${p.pickNumber} 顺位 · ${p.teamId} 选中 ${p.prospect}`);
         return refresh([pick ? "选秀结果" : `已揭晓 ${selected.length} 个签位`, ...picks].join("\n"));
       }
+      case "scout": {
+        const player = resolvePlayer(s.prospects, intent.player);
+        service.scoutProspect(saveId, player.id);
+        return playerPage(this.snapshot(saveId), { kind: "player", player: player.id, source: "prospects", page: intent.page });
+      }
+      case "package":
+        if (!intent.confirm) return packagePage(s, intent.id);
+        return refresh(service.acceptDraftPackage(saveId, intent.id));
+      case "honor": {
+        const message = service.honorPlayer(saveId, intent.player, intent.retire);
+        const page = readPage(this.snapshot(saveId), "honor");
+        page.text = message + "\n\n" + page.text;
+        return page;
+      }
+      case "scheme":
+        service.setGmScheme(saveId, intent.scheme);
+        return readPage(this.snapshot(saveId), "tactics");
+      case "load": {
+        const player = resolvePlayer(s.roster, intent.player);
+        if (!intent.mode) return loadPage(s, player);
+        service.setPlayerLoad(saveId, player.id, intent.mode);
+        return readPage(this.snapshot(saveId), "tactics");
+      }
       case "tactics":
         service.setGmTactics(saveId, intent.tactics);
         return readPage(this.snapshot(saveId), "tactics");
@@ -387,17 +416,30 @@ export class TelegramGame {
         service.setRotation(saveId, team.abbr, ids, minutes);
         return refresh("已调整首发轮换。");
       }
+      case "bid": {
+        const bid = intent.id ? s.market.bids.find(b => b.id === intent.id) : s.market.bids.length === 1 ? s.market.bids[0] : null;
+        if (!bid) return readPage(s, "free_agents");
+        if (intent.action === "view") return bidPage(s, bid);
+        const result = service.respondFaBid(saveId, bid.id, intent.round ?? bid.round, intent.action);
+        return result.bid ? bidPage(this.snapshot(saveId), result.bid, result.message) : refresh(result.message);
+      }
       case "sign": {
-        if (!intent.player || intent.years === undefined || intent.avgSalary === undefined) {
-          throw new Error("签约时写明球员、年限和年薪，如「预演 3 年 25M 签下 A」。");
-        }
+        if (!intent.player) throw new Error("请写明签约球员姓名。");
         const p = resolvePlayer(s.freeAgents, intent.player);
         if (s.sheets.some((sheet) => shortId(sheet.playerId) === p.id)) return readPage(s, "contracts");
-        const args = [saveId, p.id, intent.years, intent.avgSalary, intent.option ?? null] as const;
+        const existing = s.market.bids.find(bid => bid.playerId === p.id);
+        if (existing) return bidPage(s, existing);
+        const offer = intent.years === undefined && intent.avgSalary === undefined ? signingOffer(s, p) : intent;
+        if (offer.years === undefined || offer.avgSalary === undefined) throw new Error("请同时写明年限和年薪，如「预演 3 年 25M 签下 A」。");
+        const args = [saveId, p.id, offer.years, offer.avgSalary, offer.option ?? null] as const;
+        if (s.phase === "FREE_AGENCY" && intent.mode === "execute") {
+          const result = service.openFaBid(...args);
+          return result.bid ? bidPage(this.snapshot(saveId), result.bid, result.message) : refresh(result.message);
+        }
         const preview = service.previewFaOffer(...args);
-        if (intent.mode === "preview" || !preview.accepted) return signPage(s, p, preview);
+        if (offer.mode === "preview" || !preview.accepted) return signPage(s, p, preview);
         const signed = service.submitFaOffer(...args);
-        return refresh(signed.accepted ? `签约成功 · ${p.name}，${intent.years} 年，每年 ${money(intent.avgSalary)}。` : signed.reason ?? "谈判未果。");
+        return refresh(signed.accepted ? `签约成功 · ${p.name}，${offer.years} 年，每年 ${money(offer.avgSalary)}。` : signed.reason ?? "谈判未果。");
       }
       case "extension": {
         const p = resolvePlayer(s.roster, intent.player);
@@ -479,6 +521,7 @@ export function helpText() {
     "副总听得懂「我要重建」「分析短板」「续约谁」「看约基奇」。",
     "交易可说「预演把 A 换成 B」或「询价 A」。多项筹码用 + 连接，选秀权写 2029 OKC 首轮。",
     "签约可说「预演 3 年 25M 签下 A」。阵容里的球员可以换进首发、提前续约或裁掉。",
+    "试试「查薪资空间」「切到五小跑轰」「让库里背靠背轮休」。每届有 5 次试训，选秀夜可打包换签。输入「名宿殿堂」查看退役球衣。",
     "说「继续」推进到决策点，季后赛可以逐场调整。上帝模式默认关闭，输入 /god 查看。",
   ].join("\n\n");
 }

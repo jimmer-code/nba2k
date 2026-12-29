@@ -39,7 +39,9 @@ export function extensionTerms(player: { contract: Contract; yearsPro: number; a
 export interface OfferInput {
   years: number;
   avgSalary: number;
-  option?: "TO" | null;
+  option?: "TO" | "PO" | null;
+  core?: boolean;
+  chemistry?: number;
 }
 
 /**
@@ -65,6 +67,7 @@ export function askingSalaryFor(contract: Contract, yearsPro: number, overall = 
 }
 
 export interface FaEvaluation {
+  score: number; // unrounded preference for comparing competing offers
   interest: number; // 0-100
   accept: boolean;
   reasons: string[];
@@ -73,9 +76,19 @@ export interface FaEvaluation {
   blockers: string[];
 }
 
-/** Does the team have room or an exception to pay this? `mleUsed` = the
- * team's one mid-level exception this offseason is already spent. */
-export type SigningMechanism = "SPACE" | "MINIMUM" | "MLE" | "NONE";
+export type SigningMechanism = "SPACE" | "MINIMUM" | "MLE" | "BAE" | "BIRD" | "NONE";
+
+export function availableExceptions(snap: ReturnType<typeof capSnapshot>, season: number, mleUsed: boolean, baeUsed: boolean) {
+  const money = seasonMoney(season);
+  const room = round2(money.firstApron - snap.totalSalary);
+  if (snap.capSpace > 0 || room <= money.minimumSalary || snap.rosterCount >= CBA.offseasonRosterMax) {
+    return { mle: 0, bae: 0 };
+  }
+  return {
+    mle: mleUsed ? 0 : Math.min(room, money.midLevelException),
+    bae: baeUsed ? 0 : Math.min(room, money.biAnnualException),
+  };
+}
 
 /** A restricted free agent: coming off an expired rookie-scale deal — the
  * incumbent team holds matching rights (real RFA rules). */
@@ -83,22 +96,23 @@ export function isRestrictedFa(p: { contract: { type: string }; lastTeamId: stri
   return p.contract.type === "ROOKIE" && !!p.lastTeamId;
 }
 
-export function canAfford(team: TradeTeam, avgSalary: number, rosterAfter: number, deadMoney = 0, mleUsed = false, season: number = 2027): { ok: boolean; reason: string; mechanism: SigningMechanism } {
+export function canAfford(
+  team: TradeTeam, avgSalary: number, rosterAfter: number, deadMoney = 0,
+  mleUsed = false, season = 2027, baeUsed = false, years = 1, bird = false,
+): { ok: boolean; reason: string; mechanism: SigningMechanism } {
   const m = seasonMoney(season);
-  const snap = capSnapshot(team.players.map((p) => ({ contract: p.contract })), rosterAfter, deadMoney, season);
+  const snap = capSnapshot(team.players, team.players.length, deadMoney, season);
   if (rosterAfter > CBA.offseasonRosterMax) return { ok: false, reason: `签约后人数超过休赛期上限 ${CBA.offseasonRosterMax}`, mechanism: "NONE" };
-  if (!snap.overCap) {
-    if (avgSalary <= snap.capSpace) return { ok: true, reason: "使用薪资空间", mechanism: "SPACE" };
-    return { ok: false, reason: `薪资空间不足（剩余 ${snap.capSpace.toFixed(1)}M，报价 ${avgSalary.toFixed(1)}M）`, mechanism: "NONE" };
-  }
-  // 底薪特例先于土豪线拦截：二奢球队唯一能用的签约工具就是底薪，
-  // 若先判 overSecondApron 连底薪都会被拒（与提示文案矛盾）。
-  if (avgSalary <= m.minimumSalary + 0.01) return { ok: true, reason: "使用底薪特例", mechanism: "MINIMUM" };
+  if (!Number.isFinite(avgSalary) || avgSalary < m.minimumSalary) return { ok: false, reason: "报价低于联盟底薪", mechanism: "NONE" };
+  if (bird) return { ok: true, reason: "使用鸟权续约", mechanism: "BIRD" };
+  if (avgSalary <= snap.capSpace) return { ok: true, reason: "使用薪资空间", mechanism: "SPACE" };
+  if (avgSalary === m.minimumSalary) return { ok: true, reason: "使用底薪特例", mechanism: "MINIMUM" };
+  if (snap.capSpace > 0) return { ok: false, reason: `薪资空间不足（剩余 ${snap.capSpace.toFixed(2)}M）`, mechanism: "NONE" };
   if (snap.overSecondApron) return { ok: false, reason: "球队超过第二土豪线，只能签底薪", mechanism: "NONE" };
-  if (snap.overFirstApron) return { ok: false, reason: "球队超过第一土豪线，只能签底薪", mechanism: "NONE" };
-  if (mleUsed) return { ok: false, reason: "本赛季中产特例已使用，只剩底薪可用", mechanism: "NONE" };
-  if (avgSalary <= m.midLevelException) return { ok: true, reason: `使用中产特例（上限 ${m.midLevelException.toFixed(2)}M）`, mechanism: "MLE" };
-  return { ok: false, reason: "球队在工资帽以上且特例不足以匹配报价", mechanism: "NONE" };
+  const { mle, bae } = availableExceptions(snap, season, mleUsed, baeUsed);
+  if (avgSalary <= bae && years <= 2) return { ok: true, reason: "使用双年特例", mechanism: "BAE" };
+  if (avgSalary <= mle && years <= 4) return { ok: true, reason: "使用中产特例", mechanism: "MLE" };
+  return { ok: false, reason: `受第一土豪线与特例限制，中产剩余 ${mle}M（最多 4 年），双年剩余 ${bae}M（最多 2 年）`, mechanism: "NONE" };
 }
 
 /** Player's evaluation of an offer vs. asking price, role fit, and competition. */
@@ -131,7 +145,7 @@ export function evaluateOffer(
     reasons.push(
       `报价 ${offer.avgSalary.toFixed(1)}M/年 远低于要价 ${player.askingSalary.toFixed(1)}M/年（底线 ${(moneyFloor * 100).toFixed(0)}%），被直接拒绝`,
     );
-    return { interest: 10, accept: false, reasons, minimumYears, requiredInterest: 62, blockers: [...reasons] };
+    return { score: 10, interest: 10, accept: false, reasons, minimumYears, requiredInterest: 62, blockers: [...reasons] };
   }
 
   let interest = 12 + moneyRatio * 55;
@@ -161,6 +175,18 @@ export function evaluateOffer(
     interest += 10;
     reasons.push(`母队忠诚加成 +10`);
   }
+  if (offer.chemistry !== undefined) {
+    interest += (offer.chemistry - 70) * 0.22;
+    reasons.push(`球队化学反应 ${offer.chemistry}/100`);
+  }
+  if (offer.core) {
+    interest += 9;
+    reasons.push("承诺首发及核心球权 +9");
+  }
+  if (offer.option === "PO") {
+    interest += 6;
+    reasons.push("末年球员选项 +6");
+  }
   if (offer.option === "TO") {
     interest -= 6;
     reasons.push("末年球队选项减少保障，加盟意愿 -6");
@@ -173,11 +199,12 @@ export function evaluateOffer(
   }
 
   interest += rng.float(-5, 5);
+  const score = interest;
   interest = Math.round(Math.max(0, Math.min(100, interest)));
   const blockers = [];
   if (offer.years < minimumYears) blockers.push("合同年限不足：至少 " + minimumYears + " 年，当前 " + offer.years + " 年");
   if (interest < 62) blockers.push("加盟意愿 " + interest + "/100，尚未达到 62；仅延长合同不会提高意愿");
-  return { interest, accept: blockers.length === 0, reasons, minimumYears, requiredInterest: 62, blockers };
+  return { score, interest, accept: blockers.length === 0, reasons, minimumYears, requiredInterest: 62, blockers };
 }
 
 /** AI teams generate interest in a FA (used for competition simulation). */

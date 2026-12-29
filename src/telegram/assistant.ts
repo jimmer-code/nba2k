@@ -68,7 +68,7 @@ export const planName = { CONTENDER: "争冠", PLAYOFF: "冲季后赛", REBUILD:
 export function signingOffer(s: TelegramSnapshot, p: TelegramPlayer): Extract<TelegramIntent, { kind: "sign" }> {
   const minimum = seasonMoney(s.season).minimumSalary;
   const inSeason = s.phase === "REGULAR_SEASON";
-  const years = inSeason || p.salary <= minimum && p.overall < 70 ? 1 : p.age >= 32 ? 2 : 3;
+  const years = inSeason ? 1 : p.age >= 32 ? 2 : 3;
   return { kind: "sign", mode: "preview", player: p.id, years, avgSalary: inSeason ? minimum : p.salary };
 }
 
@@ -220,7 +220,7 @@ export function advise(s: TelegramSnapshot, question = ""): Extract<TelegramInte
     lines.push("当前交易窗口已关闭，选秀夜可以重新问价。");
   }
   if (s.phase === "FREE_AGENCY" || s.phase === "REGULAR_SEASON") {
-    const budget = !s.cap.overCap ? space : s.cap.overFirstApron || s.mleUsed ? money.minimumSalary : money.midLevelException;
+    const budget = Math.max(space, money.minimumSalary, s.market.mle, s.market.bae);
     const full = s.roster.length >= (s.phase === "REGULAR_SEASON" ? CBA.maxRosterSize : CBA.offseasonRosterMax);
     const target = !full && s.freeAgents.filter((p) => fits(p) && (s.phase === "REGULAR_SEASON" || p.bird || p.salary <= budget))
       .sort((a, b) => grade(b) - grade(a))[0];
@@ -231,9 +231,9 @@ export function advise(s: TelegramSnapshot, question = ""): Extract<TelegramInte
     }
   }
   if (s.phase === "DRAFT" || /新秀|选秀/.test(question)) {
-    const target = s.prospects.find(fits);
+    const target = s.prospects.find(p => focus ? p.scouted && p.ratings[focus] >= 75 : positionFit(p, position) > 0);
     if (target) {
-      lines.push(`球探建议关注 ${target.name}，预计上限区间 ${target.scouting?.floor}–${target.scouting?.ceiling}。`);
+      lines.push(`球探建议关注 ${target.name}，预计上限区间 ${target.floor}–${target.ceiling}。`);
       actions.push([`球探卡 · ${target.name}`, { kind: "player", player: target.id, source: "prospects" }]);
     }
   }

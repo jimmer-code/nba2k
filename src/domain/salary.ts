@@ -65,6 +65,7 @@ export interface SeasonMoney {
   minTeamSalary: number;
   minimumSalary: number;
   midLevelException: number;
+  biAnnualException: number;
 }
 
 export function seasonMoney(season: number = CBA_BASE_SEASON): SeasonMoney {
@@ -77,6 +78,7 @@ export function seasonMoney(season: number = CBA_BASE_SEASON): SeasonMoney {
     minTeamSalary: round2(CBA.minTeamSalary * g),
     minimumSalary: round2(CBA.minimumSalary * g),
     midLevelException: round2(15.044 * g),
+    biAnnualException: round2(5.478 * g),
   };
 }
 

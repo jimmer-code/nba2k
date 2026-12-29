@@ -19,6 +19,7 @@ export type ReadQuery =
   | "report"
   | "market"
   | "history"
+  | "honor"
   | "tactics"
   | "bracket"
   | "lottery"
@@ -34,6 +35,12 @@ export type TelegramIntent =
   | { kind: "plan"; goal: TeamPlan }
   | { kind: "choose"; decision: string; choice: string }
   | { kind: "tactics"; tactics: Tactics }
+  | { kind: "scheme"; scheme: Parameters<GameService["setGmScheme"]>[1] }
+  | { kind: "load"; player: string; mode?: Parameters<GameService["setPlayerLoad"]>[2] }
+  | { kind: "scout"; player: string; page?: number }
+  | { kind: "package"; id: string; confirm?: boolean }
+  | { kind: "honor"; player: string; retire: boolean }
+  | { kind: "bid"; id?: string; round?: number; action: "view" | Parameters<GameService["respondFaBid"]>[3] }
   | { kind: "find"; player?: string; pick?: string }
   | { kind: "negotiation"; id: string; action: "view" | "accept" | "reject" }
   | { kind: "counter"; id: string; deal: Deal }
@@ -83,6 +90,13 @@ const READ_ALIASES: Record<string, ReadQuery> = {
   阵容: "roster",
   球员: "roster",
   薪资: "cap",
+  薪资空间: "cap",
+  轮换: "tactics",
+  轮换与体系: "tactics",
+  名宿殿堂: "honor",
+  队史名宿: "honor",
+  退役球衣: "honor",
+  冠军旗帜: "honor",
   帽空间: "cap",
   工资帽: "cap",
   cap: "cap",
@@ -228,7 +242,7 @@ export function deterministicIntent(input: string): TelegramIntent | null {
   const text = input.trim().replace(/[。!！]+$/, "");
   if (!text) return { kind: "unknown", reason: "请告诉我你想查看什么或做什么。" };
 
-  const readText = text.replace(/[？?]+$/, "").replace(/^(?:查看|看看?|显示)\s*/, "");
+  const readText = text.replace(/[？?]+$/, "").replace(/^(?:查看|查|看看?|显示)\s*/, "");
   const readKey = Object.keys(READ_ALIASES).find((key) => readText === key);
   if (readKey) return { kind: "read", query: READ_ALIASES[readKey] };
   if (/^(?:帮我|给我)?(?:查看|看看?|回顾|查下)?(?:刚才那场|刚刚那场|上一?场|最近一场|刚打完的比赛)(?:比赛)?(?:的)?(?:数据|战报|比分|统计|表现|回放)?[呢吗？?]*$/.test(text)) {
@@ -244,9 +258,27 @@ export function deterministicIntent(input: string): TelegramIntent | null {
   if (player && !/换|送出|交易|建议|补强|分析|阵容|薪资|短板|续约/.test(text)) return { kind: "player", player: player[1] };
   const plan = text.match(/^(?:建队方向[为是]?|我想|我们要|我要|改为|目标)\s*(争冠|摆烂|重建|年轻化|季后赛|冲击季后赛)$/);
   if (plan) return { kind: "plan", goal: /重建|年轻|摆烂/.test(plan[1]) ? "REBUILD" : plan[1] === "争冠" ? "CONTENDER" : "PLAYOFF" };
+  if (!/[？?]|别|不要|能否|怎么|是否|如果|建议|可以吗|要不要/.test(text)) {
+    const strategy = text.replace(/^(?:切到|切换到|改打|打|改成|切换为)\s*/, "");
+    if (/^(?:五小跑轰|七秒进攻|跑轰|seven seconds)$/i.test(strategy)) return { kind: "scheme", scheme: "seven" };
+    if (/^(?:五外空间|空间进攻|pace & space)$/i.test(strategy)) return { kind: "scheme", scheme: "space" };
+    if (/^(?:铁血防守|绞肉机|grit & grind)$/i.test(strategy)) return { kind: "scheme", scheme: "grit" };
+    if (/^(?:双塔|双塔内线|twin towers)$/i.test(strategy)) return { kind: "scheme", scheme: "twin" };
+    const load = text.match(/^(?:让|给|安排)?\s*(.+?)\s*(背靠背轮休|轮休|负荷管理|全力冲刺|常规轮换)$/);
+    if (load) return { kind: "load", player: load[1].trim(), mode: load[2] === "全力冲刺" ? "push" : load[2] === "常规轮换" ? "normal" : "manage" };
+    const workout = text.match(/^(?:试训|考察)\s*(.+)$/);
+    if (workout) return { kind: "scout", player: workout[1] };
+    if (text === "加价") return { kind: "bid", action: "raise" };
+    if (/^(?:给|加)?球员选项$/.test(text)) return { kind: "bid", action: "option" };
+    if (text === "承诺战术核心") return { kind: "bid", action: "core" };
+    if (text === "退出竞价") return { kind: "bid", action: "withdraw" };
+    if (text === "维持报价") return { kind: "bid", action: "hold" };
+  }
   const market = marketIntent(text);
   if (market) return market;
   if (/[？?]|别|不要|能否|怎么|是否|如果|建议|可以吗|要不要/.test(text)) return null;
+  const signByName = text.match(/^(?:直接|执行)?签(?:下|约)\s*([^，,\d]+)$/);
+  if (signByName) return { kind: "sign", mode: "execute", player: signByName[1].trim() };
   const advance = parseAdvance(text);
   if (advance) return advance;
 

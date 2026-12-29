@@ -1,4 +1,5 @@
 import { extensionTerms } from "./freeagency";
+import { activeScheme, type LoadMode, type Scheme } from "./coaching";
 import { contractEndSeason } from "./salary";
 import type { DayReport, LeagueGame, LeaguePlayer, LeagueState } from "./sim/season";
 import type { GmTactics } from "./types";
@@ -40,6 +41,8 @@ export interface GmCareer {
   goal: keyof typeof goals;
   trust: number;
   tactics: GmTactics;
+  scheme?: Scheme;
+  loads?: Record<string, LoadMode>;
   pending: Decision | null;
   seen: DecisionKind[];
   news: string[];
@@ -49,6 +52,8 @@ export function newCareer(phase: string, previous?: GmCareer): GmCareer {
   return {
     goal: phase === "CONTENDER" || phase === "REBUILD" ? phase : "PLAYOFF",
     trust: previous?.trust ?? 60,
+    ...(activeScheme(previous) && { scheme: previous?.scheme }),
+    ...(previous?.loads && { loads: { ...previous.loads } }),
     tactics: previous?.tactics ?? { pace: "balanced", defense: "balanced", rotation: "balanced" },
     pending: null,
     seen: [],
