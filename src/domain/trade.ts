@@ -279,6 +279,9 @@ export function validateTrade(proposal: TradeProposal, teams: TradeTeam[], seaso
       }
     }
     for (const pk of givePicks) {
+      if (pk.status !== "OWNED") {
+        issues.push({ code: "PICK_USED", severity: "BLOCKER", message: `${pk.year} 年签已使用，不能再次交易` });
+      }
       if (!pk || pk.holderTeamId !== party.teamId) {
         issues.push({ code: "PICK_NOT_OWNED", severity: "BLOCKER", message: `${team.abbr} 送出的选秀权不归其持有` });
       }
@@ -307,10 +310,12 @@ export function validateTrade(proposal: TradeProposal, teams: TradeTeam[], seaso
 
     // Roster size after trade
     const afterSize = team.players.length - givePlayers.length + recvPlayers.length;
-    if (afterSize > CBA.maxRosterSize) {
-      issues.push({ code: "ROSTER_MAX", severity: "BLOCKER", message: `${team.abbr} 交易后人数 ${afterSize} 超过上限 ${CBA.maxRosterSize}` });
+    const offseason = now?.phase === "DRAFT" || now?.phase === "FREE_AGENCY";
+    const rosterMax = offseason ? CBA.offseasonRosterMax : CBA.maxRosterSize;
+    if (afterSize > rosterMax) {
+      issues.push({ code: "ROSTER_MAX", severity: "BLOCKER", message: `${team.abbr} 交易后人数 ${afterSize} 超过上限 ${rosterMax}` });
     }
-    if (afterSize < CBA.minRosterSize) {
+    if (!offseason && afterSize < CBA.minRosterSize) {
       issues.push({ code: "ROSTER_MIN", severity: "BLOCKER", message: `${team.abbr} 交易后人数 ${afterSize} 低于下限 ${CBA.minRosterSize}` });
     }
 
@@ -686,6 +691,31 @@ export function generateTradeOffers(
     const budget = round2(Math.min(packageCeiling, offerVForTeam - tol));
     const premiumPlayer = userPackage.players.find((p) => needPremium(team, p) > 0);
 
+    // On draft night an on-the-clock pick can also fetch future capital.
+    if (now?.phase === "DRAFT" && !inCount && userPackage.picks.some((p) => p.year === season - 1)) {
+      const future = team.picks.filter((p) => p.status === "OWNED" && p.year >= season)
+        .map((pick) => ({ pick, value: pickValue(pick, season).value }))
+        .filter(({ value }) => value <= packageCeiling)
+        .sort((a, b) => b.value - a.value || a.pick.year - b.pick.year);
+      let swap: GeneratedOffer | undefined;
+      for (const { pick, value } of future) {
+        const gives: OfferAssetRef[] = [{ kind: "PICK", id: pick.id }];
+        const parties = [
+          { teamId: userTeamId, gives: userGives, receives: gives },
+          { teamId: team.id, gives, receives: userGives },
+        ];
+        const proposal = { saveId: "offers", parties };
+        if (!validateTrade(proposal, teams, season, now).legal) continue;
+        const verdict = aiEvaluateTrade(parties[1], proposal, teams, season, now);
+        if (!verdict.accept) continue;
+        swap = { teamId: team.id, gives, userNetValue: round2(value - offerV), valueDelta: verdict.valueDelta, verdict, interestNotes: ["对方想提前兑现未来选秀权"] };
+        break;
+      }
+      if (swap) {
+        offers.push(swap);
+        continue;
+      }
+    }
     // Roster bounds for BOTH sides: their after −out +inCount, and the user's
     // after −inCount +outCount must both stay within [min, max].
     const maxOut = Math.min(

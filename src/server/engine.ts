@@ -1179,10 +1179,31 @@ function prepareDraft(state: LeagueState, result: AdvanceResult) {
     const slot = lotteryResult.indexOf(origShort) + 1;
     if (slot >= 1 && slot <= (row.protection?.x ?? 0)) {
       const shift = row.protection?.yearShift || 1;
-      db2.update(picksT).set({ year: draftPickYear + shift, protection: null }).where(eq(picksT.id, row.id)).run();
+      const deferredYear = draftPickYear + shift;
+      // Keep one slot per team per draft. Existing obligations slide in
+      // order until they reach a year the original team owns outright.
+      const queue = db2.select().from(picksT).where(and(
+        eq(picksT.saveId, state.saveId), eq(picksT.round, 1), eq(picksT.status, "OWNED"),
+        eq(picksT.originalTeamId, row.originalTeamId),
+      )).all().filter((p) => p.year >= deferredYear).sort((a, b) => a.year - b.year);
+      db2.transaction((tx) => {
+        let year = deferredYear;
+        for (const pick of queue) {
+          if (pick.year !== year || pick.holderTeamId === row.originalTeamId) break;
+          year++;
+          tx.update(picksT).set({ year }).where(eq(picksT.id, pick.id)).run();
+        }
+        const returned = queue.find((p) => p.year === year && p.holderTeamId === row.originalTeamId);
+        if (returned) {
+          tx.update(picksT).set({ year: draftPickYear, protection: null }).where(eq(picksT.id, returned.id)).run();
+        } else {
+          tx.insert(picksT).values({ ...row, id: `${state.saveId}:returned-${draftPickYear}-${origShort}`, holderTeamId: row.originalTeamId, protection: null }).run();
+        }
+        tx.update(picksT).set({ year: deferredYear, protection: null }).where(eq(picksT.id, row.id)).run();
+      });
       const holderAbbr = state.teams.find((t) => t.id === row.holderTeamId.split(":").slice(1).join(":"))?.abbr ?? row.holderTeamId;
       const origAbbr = state.teams.find((t) => t.id === origShort)?.abbr ?? origShort;
-      logEvent(state.saveId, "DRAFT", `保护条款生效：${origAbbr} 抽到第 ${slot} 顺位（前 ${row.protection?.x} 保护），选秀权归还原队；${holderAbbr} 顺延至 ${draftPickYear + shift} 年首轮（无保护）`, { pickId: row.id, slot });
+      logEvent(state.saveId, "DRAFT", `保护条款生效：${origAbbr} 抽到第 ${slot} 顺位（前 ${row.protection?.x} 保护），选秀权归还原队；${holderAbbr} 顺延至 ${deferredYear} 年首轮（无保护）`, { pickId: row.id, slot });
     }
   }
   const pickHolder = (round: number, origShort: string): string => {
@@ -1484,7 +1505,7 @@ export function requestTradeOffers(saveId: string, gives: { kind: "PLAYER" | "PI
     .filter((a) => a.kind === "PICK")
     .map((a) => {
       const pk = userTeam.picks.find((x) => x.id === a.id);
-      if (!pk) throw new EngineError("PICK_NOT_OWNED", "送出的选秀权不归你持有");
+      if (!pk || pk.status !== "OWNED") throw new EngineError("PICK_NOT_OWNED", "送出的选秀权不归你持有");
       return pk;
     });
   const noTrade = players.filter((p) => p.contract.noTrade);
@@ -1514,12 +1535,13 @@ export function requestTradeOffers(saveId: string, gives: { kind: "PLAYER" | "PI
   offers.map((o) => {
     const negotiationId = `tn-${hashSeed(`${saveId}:${save.season}:${userShort}:${o.teamId}:${gives.map((a) => `${a.kind}:${a.id}`).sort().join("|")}`).toString(36)}`;
     const previous = existing.find((n) => n.id === negotiationId);
-    const negotiation: TradeNegotiation = previous && ["OPEN", "READY"].includes(previous.status)
+    const negotiation: TradeNegotiation = previous && previous.expiresOn >= createdOn && ["OPEN", "READY"].includes(previous.status)
       ? previous
       : {
           id: negotiationId,
           fromTeam: o.teamId,
           userTeam: userShort,
+          opening: { gives: userGiveRefs, receives: o.gives },
           userGives: userGiveRefs,
           aiGives: o.gives,
           round: 1,
@@ -1594,6 +1616,7 @@ export interface TradeNegotiation {
   expiresOn: string;
   lastVerdict?: ReturnType<typeof aiEvaluateTrade>;
   history: TradeNegotiationTurn[];
+  opening?: { gives: OfferAssetRef[]; receives: OfferAssetRef[] };
 }
 
 type LabeledTradeNegotiation = TradeNegotiation & {
@@ -1702,6 +1725,7 @@ export function counterTradeNegotiation(saveId: string, negotiationId: string, i
   }
   const verdict = aiEvaluateTrade(parties[1], { saveId, parties }, teams, save.season, { phase: save.phase, date: save.currentDate });
   const turn: TradeNegotiationTurn = { round: item.round, userGives, aiGives, legal: true, verdict, at: now() };
+  item.opening ??= { gives: item.userGives, receives: item.aiGives };
   item.userGives = userGives;
   item.aiGives = aiGives;
   item.lastVerdict = verdict;
@@ -1758,13 +1782,24 @@ export function acceptTradeNegotiation(saveId: string, negotiationId: string) {
     persistTradeNegotiations(saveId, all);
     return { negotiationId, accepted: false as const, status: item.status, validation, verdict, reason: verdict.feedback };
   }
-  const exec = executeTrade(saveId, parties, { note: "完成 Trade Finder 谈判", allowPostDeadline: lateRegularSeason });
-  if (!exec.executed) return { negotiationId, accepted: false as const, status: item.status, validation, verdict, reason: "执行失败" };
-  item.status = "ACCEPTED";
-  item.lastVerdict = verdict;
-  persistTradeNegotiations(saveId, all);
-  logEvent(saveId, "TRADE", `完成与 ${item.fromTeam} 的 Trade Finder 谈判`, { negotiationId, round: item.round, verdict });
-  return { negotiationId, accepted: true as const, status: item.status, validation, verdict };
+  return getDb().transaction(() => {
+    const exec = executeTrade(saveId, parties, { note: "完成 Trade Finder 谈判", allowPostDeadline: lateRegularSeason });
+    if (!exec.executed) return { negotiationId, accepted: false as const, status: item.status, validation, verdict, reason: "执行失败" };
+    item.status = "ACCEPTED";
+    item.lastVerdict = verdict;
+    const traded = new Set([...item.userGives, ...item.aiGives].map((a) => a.id));
+    const withdrawn: string[] = [];
+    for (const rival of all) {
+      if (rival.id === item.id || !["OPEN", "READY"].includes(rival.status)) continue;
+      if ([...rival.userGives, ...rival.aiGives].some((a) => traded.has(a.id))) {
+        rival.status = "EXPIRED";
+        withdrawn.push(rival.fromTeam);
+      }
+    }
+    persistTradeNegotiations(saveId, all);
+    logEvent(saveId, "TRADE", `完成与 ${item.fromTeam} 的 Trade Finder 谈判`, { negotiationId, round: item.round, verdict, withdrawn });
+    return { negotiationId, accepted: true as const, status: item.status, validation, verdict, withdrawn };
+  });
 }
 
 export function rejectTradeNegotiation(saveId: string, negotiationId: string) {
@@ -1889,6 +1924,21 @@ export function getChemistry(saveId: string, teamId: string) {
 // Draft
 // ---------------------------------------------------------------------------
 
+export function scoutUpcomingClass(saveId: string) {
+  const save = getSave(saveId);
+  if (!save) throw new EngineError("NO_SAVE", "存档不存在");
+  if (save.phase === "DRAFT") return getDraftBoard(saveId);
+  const season = save.season + 1;
+  const { override } = getDraftClassInfo(saveId, save.season);
+  return generateDraftClass(save.seed, season, 60, { tier: override }).map((p, index) => {
+    const id = `pros-${season}-${index + 1}`;
+    return {
+      id, name: p.name, position: p.position, age: p.age, heightCm: p.heightCm, weightKg: p.weightKg,
+      ratings: p.ratings, scouting: generateScoutingReport(`${saveId}:${id}`, save.seed, p.ratings),
+    };
+  });
+}
+
 export function getDraftBoard(saveId: string) {
   const db = getDb();
   const save = getSave(saveId);
@@ -1923,7 +1973,7 @@ export function getDraftOrder(saveId: string) {
 }
 
 /** One draft pick: user team chooses a prospect; AI teams auto-pick when simulated. */
-export function makeDraftPick(saveId: string, opts: { prospectId?: string; simulateAll?: boolean; godMode?: boolean }) {
+export function makeDraftPick(saveId: string, opts: { prospectId?: string; simulateAll?: boolean; untilUser?: boolean; godMode?: boolean }) {
   const db = getDb();
   const save = getSave(saveId);
   if (!save) throw new EngineError("NO_SAVE", "存档不存在");
@@ -1958,6 +2008,7 @@ export function makeDraftPick(saveId: string, opts: { prospectId?: string; simul
     const teamId = slot.holderTeamId;
     const prospects = db.select().from(playersT).where(and(eq(playersT.saveId, saveId), eq(playersT.status, "PROSPECT"), eq(playersT.draftYear, save.season))).all();
     let chosen = prospectId ? prospects.find((p) => p.id === `${saveId}:${prospectId}`) : null;
+    if (prospectId && !chosen) throw new EngineError("NO_PROSPECT", "这名新秀已被选走，请刷新选秀板");
     if (!chosen) {
       const roster = db.select().from(playersT).where(and(eq(playersT.saveId, saveId), eq(playersT.teamId, `${saveId}:${teamId}`))).all();
       const avail = prospects.map((p) => ({
@@ -2009,11 +2060,11 @@ export function makeDraftPick(saveId: string, opts: { prospectId?: string; simul
     picked.push({ pickNumber: slot.pickNumber, round: slot.round, teamId, prospect: chosen.name });
   };
 
-  if (opts.simulateAll) {
-    // If the next slot belongs to the user's team, they must pick manually
-    // unless godMode. Simulate the rest of the draft.
+  if (opts.simulateAll || opts.untilUser) {
+    const userTeamId = stripId(String(getPhaseState(saveId).userTeamId ?? ""));
     let idx = doneCount;
     while (idx < order.length) {
+      if (opts.untilUser && order[idx].holderTeamId === userTeamId) break;
       performPick(order[idx], null);
       idx++;
     }
@@ -2021,6 +2072,7 @@ export function makeDraftPick(saveId: string, opts: { prospectId?: string; simul
     performPick(nextSlot, opts.prospectId ?? null);
   }
 
+  if (!picked.length) return picked;
   logEvent(saveId, "DRAFT", `选秀：${picked.map((p) => `第 ${p.round} 轮第 ${p.pickNumber} 顺位 → ${p.prospect ?? "跳过"}`).join("；")}`, { picked }, { godMode: opts.godMode });
 
   // Finish draft when all exercised

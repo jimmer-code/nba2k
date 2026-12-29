@@ -524,6 +524,9 @@ describe("pick protections actually protect", () => {
     const order = getDraftOrder(s.saveId);
     const orlSlot = order.find((o) => o.round === 1 && o.holderTeamId === orl.id.split(":").slice(1).join(":") || o.holderTeamId === orl.id);
     expect(orlSlot).toBeTruthy();
+    const ledger = db.select().from(picksT).where(and(eq(picksT.saveId, s.saveId), eq(picksT.originalTeamId, orl.id), eq(picksT.round, 1))).all();
+    expect(ledger.filter((p) => p.year === season).map((p) => p.holderTeamId)).toEqual([orl.id]);
+    expect(ledger.filter((p) => p.year === season + 1).map((p) => p.holderTeamId)).toEqual([bos.id]);
   }, 300_000);
 });
 

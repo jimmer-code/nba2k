@@ -25,6 +25,7 @@ export type GameService = {
   executeTrade: typeof engine.executeTrade;
   listInboundOffers: typeof engine.listInboundOffers;
   respondInboundOffer: typeof engine.respondInboundOffer;
+  scoutUpcomingClass: typeof engine.scoutUpcomingClass;
   getDraftBoard: typeof engine.getDraftBoard;
   getDraftOrder: typeof engine.getDraftOrder;
   makeDraftPick: typeof engine.makeDraftPick;
@@ -69,6 +70,7 @@ export function createGameService(): GameService {
     executeTrade: engine.executeTrade,
     listInboundOffers: engine.listInboundOffers,
     respondInboundOffer: engine.respondInboundOffer,
+    scoutUpcomingClass: engine.scoutUpcomingClass,
     getDraftBoard: engine.getDraftBoard,
     getDraftOrder: engine.getDraftOrder,
     makeDraftPick: engine.makeDraftPick,
