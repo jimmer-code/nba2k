@@ -30,6 +30,7 @@
     "realism:report": "TSX_TSCONFIG_PATH=scripts/tsconfig.json tsx scripts/realism-report.ts"
   },
   "dependencies": {
+    "@napi-rs/canvas": "1.2.1",
     "better-sqlite3": "^13.0.3",
     "drizzle-kit": "^0.31.10",
     "drizzle-orm": "^0.45.2",
