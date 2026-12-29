@@ -2,11 +2,12 @@
 // development, awards. Pure functions over a plain LeagueState — no DB here.
 
 import { rngFor } from "../rng";
+import { createDevelopmentProfile } from "../development";
 import { simulateGame, type SimPlayer, type RotationConfig } from "./game";
 import { computeChemistry } from "../chemistry";
-import type { SeasonPhase, GameType, Contract } from "../types";
+import type { SeasonPhase, GameType, Contract, DevelopmentState } from "../types";
 
-export const SEASON_SIM_VERSION = "SEASON-SIM v2.1";
+export const SEASON_SIM_VERSION = "SEASON-SIM v2.2";
 
 export interface LeagueTeam {
   id: string;
@@ -36,7 +37,7 @@ export interface LeaguePlayer {
   role: string;
   satisfaction: number;
   injury: { description: string; weeksRemaining: number; severity: "MINOR" | "MODERATE" | "SEVERE" } | null;
-  development: { trajectory: string; growthLeft: number; lastDelta: number };
+  development: DevelopmentState;
   stamina: number;
   lastGameDate: string | null;
 }
@@ -319,12 +320,16 @@ function simAndApply(state: LeagueState, g: LeagueGame, report: DayReport) {
   g.awayScore = result.awayScore;
   g.status = "FINAL";
   g.box = result.box;
-  if (g.homeScore >= g.awayScore) {
-    home.wins++;
-    away.losses++;
-  } else {
-    away.wins++;
-    home.losses++;
+  // Standings record is regular-season only. Playoff results live in the
+  // series/game records and must not turn 81-1 into a misleading 85-3.
+  if (g.type === "REGULAR") {
+    if (g.homeScore >= g.awayScore) {
+      home.wins++;
+      away.losses++;
+    } else {
+      away.wins++;
+      home.losses++;
+    }
   }
 
   // Apply box to player season stats.
@@ -617,17 +622,27 @@ export function applyDevelopment(state: LeagueState): { playerId: string; name: 
     const rng = rngFor(state.seed, `dev:${state.season}:${p.id}`);
     const overall = p.ratings.overall;
     const pot = p.ratings.potential;
-    // Growth budget: explicit potential when scouted (synthetic classes);
-    // otherwise the seeded growthLeft estimate — real-data players have no
-    // potential, and without this fallback the field is dead data.
-    const budget = pot != null
-      ? Math.max(0, Math.min(20, pot - overall))
-      : Math.max(0, p.development?.growthLeft ?? 0);
+    // Legacy prospects acquire their private profile only when the next
+    // offseason runs. Reading/upgrading the application never rerolls saves.
+    if (pot != null && !p.development.profile) {
+      const profile = createDevelopmentProfile(state.seed, p.id, p.age, overall, pot);
+      const legacy = rngFor(state.seed, `legacy-breakout:${p.id}`);
+      if (p.age <= 26 && p.development.breakoutCeiling && legacy.chance(p.development.breakoutChance ?? 0)) {
+        profile.ceiling = Math.max(profile.ceiling, p.development.breakoutCeiling);
+        profile.breakoutAge = Math.max(p.age, legacy.int(23, 26));
+        profile.peakAge = Math.max(profile.peakAge, profile.breakoutAge + 3);
+      }
+      p.development = { ...p.development, profile };
+    }
+    const profile = p.development.profile;
+    const budget = profile ? Math.max(0, profile.ceiling - overall) : Math.max(0, p.development.growthLeft);
     let delta = 0;
-    if (p.age <= 28 && budget > 0) {
+    if (profile) {
+      delta = prospectDevelopmentDelta(p, state.seed, state.season);
+    } else if (p.age <= 28 && budget > 0) {
       const s = p.seasonStats[0];
       const mf = devMinutesFactor(s?.g ?? 0, s && s.g > 0 ? s.mp / s.g : 0);
-      delta = rng.chance(0.25 + budget * 0.05 + mf.chance) ? rng.int(1, Math.max(1, Math.round(budget / 2) + mf.ceil)) : rng.int(-1, 1);
+      delta = rng.chance(Math.min(0.85, 0.25 + budget * 0.05 + mf.chance)) ? rng.int(1, Math.max(1, Math.round(budget / 2) + mf.ceil)) : rng.int(-1, 1);
     } else if (p.age <= 28) {
       delta = rng.chance(0.4) ? rng.int(0, 2) : rng.int(-1, 0);
     } else if (p.age >= 32) {
@@ -636,27 +651,34 @@ export function applyDevelopment(state: LeagueState): { playerId: string; name: 
     delta = Math.max(-6, Math.min(5, delta));
     const r = p.ratings;
     const newOverall = Math.max(25, Math.min(99, overall + delta));
-    const shift = (v: number) => Math.max(25, Math.min(99, v + delta));
+    const shift = (skill: keyof Pick<LeaguePlayer["ratings"], "inside" | "finishing" | "threePoint" | "freeThrow" | "playmaking" | "rebounding" | "perimeterD" | "interiorD">) => {
+      const learning = rngFor(state.seed, `skill-learning:${p.id}:${skill}`).float(0.35, 1.65);
+      const change = profile ? Math.round(delta * learning + rng.float(-0.6, 0.6)) : delta;
+      return Math.max(25, Math.min(99, r[skill] + change));
+    };
     p.ratings = {
       ...r,
       overall: newOverall,
-      inside: shift(r.inside),
-      finishing: shift(r.finishing),
-      threePoint: shift(r.threePoint),
-      freeThrow: shift(r.freeThrow),
-      playmaking: shift(r.playmaking),
-      rebounding: shift(r.rebounding),
-      perimeterD: shift(r.perimeterD),
-      interiorD: shift(r.interiorD),
+      inside: shift("inside"),
+      finishing: shift("finishing"),
+      threePoint: shift("threePoint"),
+      freeThrow: shift("freeThrow"),
+      playmaking: shift("playmaking"),
+      rebounding: shift("rebounding"),
+      perimeterD: shift("perimeterD"),
+      interiorD: shift("interiorD"),
     };
+    if (profile && pot != null) updatePotentialEstimate(p, pot, delta);
     p.development = {
+      ...p.development,
       trajectory: delta > 0 ? "GROWING" : delta < 0 ? "DECLINING" : "STABLE",
-      // potential-driven budgets re-derive each year; growthLeft-driven
-      // budgets are consumed — growth spent is growth gone.
       growthLeft: pot != null
-        ? Math.max(0, pot - newOverall)
+        ? Math.max(0, (p.ratings.potential ?? pot) - newOverall)
         : Math.max(0, (p.development?.growthLeft ?? 0) - Math.max(0, delta)),
       lastDelta: delta,
+      breakoutChance: p.development?.breakoutChance,
+      breakoutCeiling: p.development?.breakoutCeiling ?? null,
+      breakoutTriggered: p.development?.breakoutTriggered ?? false,
     };
     // Morale drift: losing wears on good players (esp. aging vets), a
     // high-overall player stuck on the bench is unhappy, winning repairs.
@@ -676,6 +698,37 @@ export function applyDevelopment(state: LeagueState): { playerId: string; name: 
     if (delta !== 0) out.push({ playerId: p.id, name: p.name, delta });
   }
   return out;
+}
+
+function prospectDevelopmentDelta(p: LeaguePlayer, seed: number, season: number): number {
+  const profile = p.development.profile!;
+  const rng = rngFor(seed, `prospect-development:${season}:${p.id}`);
+  if (p.age >= 32 || p.age > profile.peakAge + 2) {
+    return rng.chance(0.7) ? -rng.int(1, p.age >= 35 ? 4 : 2) : 0;
+  }
+  if (p.age > profile.peakAge) return rng.chance(0.3) ? -1 : 0;
+  const room = Math.max(0, profile.ceiling - p.ratings.overall);
+  const s = p.seasonStats[0];
+  const minutes = devMinutesFactor(s?.g ?? 0, s && s.g > 0 ? s.mp / s.g : 0);
+  const waiting = profile.breakoutAge != null && p.age < profile.breakoutAge;
+  const chance = Math.max(0.05, Math.min(0.85, (0.3 + room * 0.03 + minutes.chance) * profile.growthRate * (waiting ? 0.2 : 1)));
+  if (room > 0 && rng.chance(chance)) {
+    const leap = profile.breakoutAge != null && p.age >= profile.breakoutAge && p.age <= profile.breakoutAge + 1 ? 1 : 0;
+    const maxGain = Math.max(1, Math.min(5, Math.round(room * 0.27 * profile.growthRate) + minutes.ceil + leap));
+    return Math.min(room, rng.int(1, maxGain));
+  }
+  return rng.chance(0.2) ? -rng.int(1, 2) : 0;
+}
+
+/** Update scouting from observed progress only, without consulting private talent. */
+function updatePotentialEstimate(p: LeaguePlayer, previous: number, delta: number) {
+  const games = p.seasonStats[0]?.g ?? 0;
+  if (games < 25) return;
+  const remainingYears = Math.max(0, 27 - p.age);
+  const observedProjection = p.ratings.overall + remainingYears * Math.max(0.5, delta * 0.65);
+  const expected = Math.max(p.ratings.overall, Math.min(95, Math.round(previous * 0.8 + observedProjection * 0.2)));
+  const width = Math.max(3, Math.round(((p.ratings.potentialHigh ?? previous + 6) - (p.ratings.potentialLow ?? previous - 6)) * 0.45));
+  p.ratings = { ...p.ratings, potential: expected, potentialLow: Math.max(25, expected - width), potentialHigh: Math.min(99, expected + width), confidence: Math.min(0.9, p.ratings.confidence + 0.05) };
 }
 
 /**

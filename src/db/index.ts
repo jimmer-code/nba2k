@@ -5,6 +5,7 @@ import path from "node:path";
 import fs from "node:fs";
 
 const DB_PATH = process.env.NBA2K_DB_PATH ?? path.join(process.cwd(), "data", "nba2k-gm.db");
+const MIGRATIONS_PATH = process.env.NBA2K_MIGRATIONS_PATH ?? path.join(process.cwd(), "drizzle");
 
 let _db: ReturnType<typeof createDb> | null = null;
 
@@ -15,7 +16,7 @@ function createDb() {
   sqlite.pragma("foreign_keys = ON");
   const db = drizzle(sqlite);
   // Apply pending migrations on first use (dev-friendly bootstrap).
-  migrate(db, { migrationsFolder: path.join(process.cwd(), "drizzle") });
+  migrate(db, { migrationsFolder: MIGRATIONS_PATH });
   return db;
 }
 

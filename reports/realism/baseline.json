@@ -1,0 +1,130 @@
+{
+  "generatedAt": "2026-10-23T14:37:58.151Z",
+  "seed": 20261023,
+  "sampleGames": 120,
+  "data": {
+    "provider": "WIKIPEDIA",
+    "season": 2027,
+    "sourceUrl": "https://en.wikipedia.org/wiki/Boston%20Celtics",
+    "retrievedAt": "2026-09-13T16:30:09.402Z",
+    "licenseNote": "来源：Wikipedia（CC BY-SA 4.0）。名单为事实数据（姓名/位置/身高/体重/年龄/号码），使用需署名并以相同方式共享。",
+    "contractMeta": {
+      "provider": "ESPN",
+      "sourceUrl": "https://sports.core.api.espn.com/v2/sports/basketball/leagues/nba/seasons/2027",
+      "retrievedAt": "2026-09-18T09:06:31.621Z",
+      "season": 2027,
+      "licenseNote": "来源：ESPN 公开数据端点。当前赛季真实薪资与剩余年数；未来年份按同等薪资平推（近似）。公益数据，仅本地个人使用。"
+    },
+    "missingProvenance": 0
+  },
+  "reference": {
+    "leagueTeamPpg": 115.8,
+    "topFivePpg": 30.1
+  },
+  "metrics": {
+    "sourcePlayersWithPerGame": 412,
+    "sourcePpgMean": 10.69,
+    "sourceTopFivePpg": 30.08,
+    "simulatedGames": 120,
+    "simulatedTeamPpg": 110.48,
+    "simulatedTopFivePpg": 32.67,
+    "simulatedTeamScoreStd": 4.53,
+    "ratingOverallMean": 71.72,
+    "ratingOverallStd": 11.43,
+    "ratingMatches": 412,
+    "ratingPpgCorrelation": 0.938
+  },
+  "tradeMetrics": {
+    "candidate": "Jayson Tatum",
+    "outgoingMarketValue": 144.92,
+    "offers": 6,
+    "legalOffers": 6,
+    "acceptedOffers": 6,
+    "negotiations": 6,
+    "negotiationsWithinRoundCap": true,
+    "negotiationStatuses": {
+      "OPEN": 6
+    },
+    "averageUserNetValue": 40.87,
+    "maxUserPremiumRatio": 0.32,
+    "samples": [
+      {
+        "teamId": "NYK",
+        "userNetValue": 46.35,
+        "gives": [
+          "nba-karl-anthony-towns-32",
+          "pk-2031-2-NYK",
+          "pk-2028-1-NYK"
+        ]
+      },
+      {
+        "teamId": "PHX",
+        "userNetValue": 46.35,
+        "gives": [
+          "nba-devin-booker-15",
+          "pk-2031-2-PHX",
+          "pk-2031-1-PHX"
+        ]
+      },
+      {
+        "teamId": "UTA",
+        "userNetValue": 41.76,
+        "gives": [
+          "nba-lauri-markkanen-23",
+          "pk-2031-2-UTA",
+          "pk-2033-1-UTA"
+        ]
+      },
+      {
+        "teamId": "OKC",
+        "userNetValue": 40.97,
+        "gives": [
+          "nba-shai-gilgeous-alexander-2",
+          "pk-2031-2-OKC"
+        ]
+      },
+      {
+        "teamId": "IND",
+        "userNetValue": 37.37,
+        "gives": [
+          "nba-tyrese-haliburton",
+          "pk-2031-2-IND"
+        ]
+      },
+      {
+        "teamId": "CLE",
+        "userNetValue": 32.41,
+        "gives": [
+          "nba-donovan-mitchell-45",
+          "pk-2031-2-CLE"
+        ]
+      }
+    ]
+  },
+  "draftMetrics": {
+    "classSamples": 100,
+    "generationalClassRate": 0.17,
+    "topFiveOverallMean": 73.32,
+    "prospectAgeMean": 20.12,
+    "positionShare": {
+      "PG": 0.2,
+      "SG": 0.2,
+      "SF": 0.2,
+      "PF": 0.2,
+      "C": 0.2
+    }
+  },
+  "checks": {
+    "provenanceComplete": true,
+    "thirtyTeams": true,
+    "simulatedScoreNearReference": true,
+    "simulatedTopScorerNearReference": true,
+    "ratingTracksScoring": true,
+    "tradeFinderOffersLegal": true,
+    "tradeFinderPremiumBounded": true,
+    "tradeNegotiationsBounded": true,
+    "draftClassRateInHistoricalBand": true,
+    "draftPositionMixBalanced": true
+  },
+  "status": "PASS"
+}

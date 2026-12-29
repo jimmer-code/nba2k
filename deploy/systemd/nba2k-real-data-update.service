@@ -1,0 +1,21 @@
+[Unit]
+Description=NBA2K daily real roster and draft-pick refresh
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/srv/nba2k
+EnvironmentFile=/etc/nba2k/nba2k-telegram.env
+Environment=NBA2K_DB_PATH=/srv/nba2k-data/game.db
+Environment=NBA2K_MIGRATIONS_PATH=/srv/nba2k/drizzle
+ExecStart=/usr/bin/flock -n /srv/nba2k-data/telegram.lock /usr/bin/node --import /srv/nba2k/node_modules/tsx/dist/loader.mjs /srv/nba2k/scripts/refresh-real-data.ts --target /srv/nba2k-data/reference/nba-real-2026-27.json --refresh-pristine
+TimeoutStartSec=15min
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/srv/nba2k-data
+UMask=0077

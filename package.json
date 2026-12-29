@@ -4,7 +4,8 @@
   "private": true,
   "scripts": {
     "dev": "next dev",
-    "build": "next build",
+    "build": "npm run telegram:check",
+    "build:web-legacy": "next build",
     "start": "next start",
     "lint": "eslint",
     "typecheck": "tsc --noEmit",
@@ -18,7 +19,15 @@
     "data:seed": "TSX_TSCONFIG_PATH=scripts/tsconfig.json tsx scripts/seed-default-save.ts",
     "calibrate": "TSX_TSCONFIG_PATH=scripts/tsconfig.json tsx scripts/calibrate.ts",
     "glm:smoke": "TSX_TSCONFIG_PATH=scripts/tsconfig.json tsx scripts/glm-smoke.ts",
-    "data:fetch-contracts": "TSX_TSCONFIG_PATH=scripts/tsconfig.json tsx scripts/fetch-nba-contracts.ts"
+    "data:fetch-contracts": "TSX_TSCONFIG_PATH=scripts/tsconfig.json tsx scripts/fetch-nba-contracts.ts",
+    "data:diff": "TSX_TSCONFIG_PATH=scripts/tsconfig.json tsx scripts/real-data-diff.ts",
+    "data:promote": "TSX_TSCONFIG_PATH=scripts/tsconfig.json tsx scripts/promote-real-payload.ts",
+    "data:refresh": "TSX_TSCONFIG_PATH=scripts/tsconfig.json tsx scripts/refresh-real-data.ts",
+    "telegram:doctor": "TSX_TSCONFIG_PATH=scripts/tsconfig.json tsx scripts/telegram-doctor.ts",
+    "telegram:start": "TSX_TSCONFIG_PATH=scripts/tsconfig.json tsx scripts/telegram-bot.ts",
+    "telegram:smoke": "TSX_TSCONFIG_PATH=scripts/tsconfig.json tsx scripts/telegram-smoke.ts",
+    "telegram:check": "node scripts/verify-telegram-build.mjs",
+    "realism:report": "TSX_TSCONFIG_PATH=scripts/tsconfig.json tsx scripts/realism-report.ts"
   },
   "dependencies": {
     "better-sqlite3": "^13.0.3",
@@ -32,7 +41,6 @@
     "zod": "^4.6.2"
   },
   "devDependencies": {
-    "@modelcontextprotocol/sdk": "^1.30.0",
     "@tailwindcss/postcss": "^4",
     "@types/better-sqlite3": "^9.6.0",
     "@types/node": "^24.13.4",

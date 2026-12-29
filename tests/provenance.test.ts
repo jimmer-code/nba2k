@@ -7,6 +7,7 @@ import { parsePlayersCsv } from "@/data/providers/csv";
 import { assertProvenance, ProviderError } from "@/data/providers/types";
 import { balldontlieAdapter } from "@/data/providers/balldontlie";
 import { sportradarAdapter } from "@/data/providers/sportradar";
+import { loadRealPayload, validateRealPayload } from "@/data/real";
 
 describe("Demo data provenance", () => {
   it("demo players carry DEMO provider + license note", () => {
@@ -68,6 +69,14 @@ describe("Import provenance enforcement", () => {
 
   it("Sportradar adapter without license fails clearly, no scraping", async () => {
     await expect(sportradarAdapter.fetchSeason(2027, { apiKey: "test" })).rejects.toThrow(/授权/);
+  });
+
+  it("bundled real payload has a complete, reviewable provenance envelope", () => {
+    const payload = loadRealPayload();
+    expect(payload).toBeTruthy();
+    expect(validateRealPayload(payload!)).toEqual([]);
+    expect(payload!.teams).toHaveLength(30);
+    expect(payload!.players.filter((player) => player.perGame?.ppg != null).length).toBeGreaterThan(300);
   });
 });
 

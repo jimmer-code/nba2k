@@ -2,9 +2,30 @@
 
 import { rngFor } from "./rng";
 import { rookieScaleSalary, CBA, round2, seasonMoney } from "./salary";
-import type { ScoutingReport } from "./types";
+import { createDevelopmentProfile } from "./development";
+import type { DevelopmentProfile, DraftClassOverride, DraftClassTier, ScoutingReport } from "./types";
 
-export const DRAFT_RULES_VERSION = `${CBA.version} / DRAFT-RULES v1.0`;
+export const DRAFT_RULES_VERSION = `${CBA.version} / DRAFT-RULES v2.0`;
+
+export interface DraftClassProfile {
+  tier: DraftClassTier;
+  label: string;
+  eliteProspectChance: number;
+  lotteryCount: number;
+}
+
+export function resolveDraftClassProfile(seed: number, season: number, override: DraftClassOverride = "AUTO"): DraftClassProfile {
+  if (override === "STRONG") return { tier: "STRONG", label: "大年", eliteProspectChance: 0.32, lotteryCount: 10 };
+  if (override === "WEAK") return { tier: "WEAK", label: "小年", eliteProspectChance: 0.04, lotteryCount: 5 };
+  if (override === "NORMAL") return { tier: "NORMAL", label: "普通年", eliteProspectChance: 0.12, lotteryCount: 7 };
+  const rng = rngFor(seed, `draft-tier:${season}`);
+  const roll = rng.next();
+  return roll < 0.18
+    ? { ...resolveDraftClassProfile(seed, season, "STRONG"), label: "偏强" }
+    : roll < 0.5
+      ? { ...resolveDraftClassProfile(seed, season, "WEAK"), label: "偏弱" }
+      : { ...resolveDraftClassProfile(seed, season, "NORMAL"), label: "普通" };
+}
 
 export interface DraftProspect {
   id: string;
@@ -83,7 +104,9 @@ export function generateScoutingReport(prospectId: string, seed: number, ratings
     comparison: rng.pick(COMPARISONS),
     floor: r?.potentialLow ?? 40,
     ceiling: r?.potentialHigh ?? 75,
-    note: `球探报告基于试训与比赛观察生成，floor/ceiling 为估计区间，不是确定值。`,
+    expectedPeak: r?.potential ?? null,
+    confidence: r?.confidence ?? 0,
+    note: "潜力为球探对巅峰能力的预估，区间包含判断误差，不保证兑现；后续随实际表现修正。",
   };
 }
 
@@ -152,8 +175,8 @@ export function aiDraftPick(
   for (const pos of teamRosterPositions) posCount.set(pos, (posCount.get(pos) ?? 0) + 1);
   const scored = available.map((p) => {
     const need = 1 / (1 + (posCount.get(p.position) ?? 0) * 0.35);
-    const upside = (p.ratings.potentialHigh ?? p.ratings.overall) * 0.35 + p.ratings.overall * 0.65;
-    return { p, score: upside * need + rng.float(-4, 4) };
+    const projection = (p.ratings.potential ?? p.ratings.overall) * 0.4 + p.ratings.overall * 0.6;
+    return { p, score: projection - (1 - need) * 8 + rng.float(-3, 3) };
   });
   scored.sort((a, b) => b.score - a.score);
   return scored[0].p;
@@ -215,69 +238,70 @@ export interface ProspectSeed {
     confidence: number;
     ratingVersion: string;
   };
+  /** Internal calibration label; it is not shown as a scouting fact. */
+  qualityTier: "GENERATIONAL" | "LOTTERY" | "FIRST_ROUND" | "DEPTH";
+  development: { profile: DevelopmentProfile };
 }
 
 /**
  * Deterministic draft class for a season. Talent is top-heavy like a real
  * class: a few blue-chippers, a first-round tier, then long-tail depth.
  */
-export function generateDraftClass(seed: number, season: number, count = 60): ProspectSeed[] {
+export function generateDraftClass(seed: number, season: number, count = 60, options: { tier?: DraftClassOverride } = {}): ProspectSeed[] {
   const rng = rngFor(seed, `draft-class:${season}`);
   const used = new Set<string>();
   const prospects: ProspectSeed[] = [];
-
-  // Pre-roll class quality so a season can be strong or weak overall. Floor
-  // is raised so even a "weak" class still has draftable talent — a real
-  // class never has zero players worth a first-round pick.
-  const classStrength = rng.float(0.9, 1.14);
-  // ~18% of classes carry a generational talent — a consensus #1 whose
-  // floor is already star-level. Real drafts have LeBron/Wemby years.
-  const generationalIdx = rng.chance(0.18) ? rng.int(0, 2) : -1;
+  const profile = resolveDraftClassProfile(seed, season, options.tier ?? "AUTO");
+  const classDirection = profile.tier === "STRONG" ? 1 : profile.tier === "WEAK" ? -1 : 0;
+  const eliteIndex = rng.chance(profile.eliteProspectChance) ? rng.int(0, Math.min(4, count - 1)) : -1;
 
   for (let i = 0; i < count; i++) {
     let name = `${PROSPECT_FIRST[rng.int(0, PROSPECT_FIRST.length - 1)]} ${PROSPECT_LAST[rng.int(0, PROSPECT_LAST.length - 1)]}`;
     while (used.has(name)) name = `${PROSPECT_FIRST[rng.int(0, PROSPECT_FIRST.length - 1)]} ${PROSPECT_LAST[rng.int(0, PROSPECT_LAST.length - 1)]}`;
     used.add(name);
 
-    const position = CLASS_POSITIONS[i % CLASS_POSITIONS.length];
+    const position = rng.pick(CLASS_POSITIONS);
+    const classShift = classDirection * rng.int(0, 2);
     const tier = rng.next();
-    let overall = Math.round(
-      (tier < 0.08 ? rng.int(70, 76) : tier < 0.3 ? rng.int(64, 69) : tier < 0.65 ? rng.int(57, 63) : rng.int(50, 56)) * classStrength,
-    );
-    const age = i === generationalIdx ? rng.int(18, 19) : tier < 0.4 ? rng.int(19, 20) : rng.int(19, 22);
-    if (i === generationalIdx) overall = rng.int(78, 83);
-    const potential = Math.min(99, overall + rng.int(4, age <= 20 ? 20 : 12));
+    const isStar = i === eliteIndex;
+    const isLottery = !isStar && i < profile.lotteryCount;
+    const overall = isStar ? rng.int(78, 83) : (i < 3 ? rng.int(69, 76) : isLottery ? rng.int(65, 72) : i < 30 ? rng.int(60, 68) : rng.int(54, 64)) + classShift;
+    const age = isStar ? rng.int(19, 20) : tier < 0.4 ? rng.int(19, 20) : rng.int(19, 22);
+    const potential = Math.max(overall, Math.min(95, (isStar ? rng.int(89, 94) : i < 3 ? rng.int(84, 91) : isLottery ? rng.int(78, 86) : i < 30 ? rng.int(72, 82) : rng.int(63, 76)) + classShift));
     const [h0, h1] = CLASS_HEIGHT[position];
     const [w0, w1] = CLASS_WEIGHT[position];
     const heightCm = rng.int(h0, h1);
     const weightKg = rng.int(w0, w1);
 
-    const bias = (b: number) => Math.max(30, Math.min(95, overall + b + rng.int(-8, 8)));
+    const specialty = rng.pick(["SHOOTING", "PLAYMAKING", "DEFENSE", "FINISHING"] as const);
+    const bias = (b: number, skill?: typeof specialty) => Math.max(30, Math.min(95, overall + b + rng.int(-8, 8) + (skill === specialty ? 9 : skill ? -3 : 0)));
     const isBig = position === "PF" || position === "C";
     const isGuard = position === "PG" || position === "SG";
     const ratings: ProspectSeed["ratings"] = {
       overall,
       inside: bias(isBig ? 8 : -6),
-      finishing: bias(isGuard ? 4 : 0),
-      shooting: bias(isGuard ? 6 : -4),
-      threePoint: bias(position === "PG" ? 4 : position === "SG" ? 8 : isBig ? -10 : 0),
+      finishing: bias(isGuard ? 4 : 0, "FINISHING"),
+      shooting: bias(isGuard ? 6 : -4, "SHOOTING"),
+      threePoint: bias(position === "PG" ? 4 : position === "SG" ? 8 : isBig ? -10 : 0, "SHOOTING"),
       freeThrow: bias(isGuard ? 8 : isBig ? -6 : 0),
-      playmaking: bias(position === "PG" ? 12 : isBig ? -8 : 0),
+      playmaking: bias(position === "PG" ? 12 : isBig ? -8 : 0, "PLAYMAKING"),
       rebounding: bias(isBig ? 10 : -6),
-      perimeterD: bias(isGuard ? 6 : -4),
-      interiorD: bias(position === "C" ? 12 : position === "PF" ? 6 : -8),
+      perimeterD: bias(isGuard ? 6 : -4, "DEFENSE"),
+      interiorD: bias(position === "C" ? 12 : position === "PF" ? 6 : -8, "DEFENSE"),
       usageTendency: round2(rng.float(0.15, 0.45)),
       potential,
-      potentialLow: i === generationalIdx ? overall - rng.int(2, 5) : Math.max(overall + 1, potential - rng.int(4, 12)),
-      potentialHigh: Math.min(99, potential + rng.int(2, 8)),
+      potentialLow: Math.max(40, potential - rng.int(6, 12)),
+      potentialHigh: Math.min(99, potential + rng.int(3, 7)),
       // Consensus visibility: blue-chippers are scouted hard (high confidence);
       // deep-draft prospects stay foggy — finding value late is the skill.
-      confidence: round2(i === generationalIdx ? rng.float(0.6, 0.75) : tier < 0.08 ? rng.float(0.5, 0.7) : tier < 0.3 ? rng.float(0.32, 0.5) : rng.float(0.2, 0.4)),
-      ratingVersion: "synthetic-class-v1",
+      confidence: round2(isStar ? rng.float(0.6, 0.78) : tier < 0.08 ? rng.float(0.5, 0.7) : tier < 0.3 ? rng.float(0.32, 0.5) : rng.float(0.2, 0.4)),
+      ratingVersion: "synthetic-class-v2",
     };
 
     const secondPosition = rng.next() < 0.3 ? CLASS_POSITIONS[rng.int(0, 4)] : null;
-    prospects.push({ name, position, secondPosition, age, heightCm, weightKg, draftYear: season, ratings });
+    const qualityTier = isStar ? "GENERATIONAL" : isLottery ? "LOTTERY" : tier < 0.3 ? "FIRST_ROUND" : "DEPTH";
+    const development = { profile: createDevelopmentProfile(seed, `pros-${season}-${i + 1}`, age, overall, potential) };
+    prospects.push({ name, position, secondPosition, age, heightCm, weightKg, draftYear: season, ratings, qualityTier, development });
   }
   return prospects;
 }

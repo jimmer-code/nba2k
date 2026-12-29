@@ -1,7 +1,7 @@
 import { and, eq, or, asc } from "drizzle-orm";
 import { getDb } from "@/db";
 import { teams as teamsT, players as playersT, games as gamesT, saves as savesT } from "@/db/schema";
-import { getPhaseState, getChemistry, deadCapHit } from "@/server/engine";
+import { getPhaseState, getChemistry, deadCapHit, loadLeagueState } from "@/server/engine";
 import { capSnapshot, seasonMoney } from "@/domain/salary";
 import { assignStarters, placeIntoSlots } from "@/domain/positions";
 import { handleError, ok, fail } from "@/server/api-helpers";
@@ -34,14 +34,17 @@ export async function GET(_req: Request, ctx: { params: Promise<{ id: string }> 
     const teamShort = shortId(userTeamFull);
 
     const teamRows = db.select().from(teamsT).where(eq(teamsT.saveId, id)).all();
-    const team = teamRows.find((t) => t.id === userTeamFull);
+    const state = loadLeagueState(id, { includeGames: false });
+    const records = new Map(state.teams.map((t) => [t.id, { wins: t.wins, losses: t.losses }]));
+    const standingsRows = teamRows.map((t) => ({ ...t, ...(records.get(shortId(t.id)) ?? { wins: t.wins, losses: t.losses }) }));
+    const team = standingsRows.find((t) => t.id === userTeamFull);
     if (!team) return fail("NO_TEAM", "球队不存在", 404);
 
     const roster = db.select().from(playersT).where(and(eq(playersT.saveId, id), eq(playersT.teamId, userTeamFull))).all();
     const active = roster.filter((p) => p.status === "ACTIVE" || p.status === "INJURED");
 
     // ---- Standings & rank ----
-    const confTeams = teamRows
+    const confTeams = standingsRows
       .filter((t) => t.conference === team.conference)
       .map((t) => ({ id: shortId(t.id), abbr: t.abbr, city: t.city, name: t.name, wins: t.wins, losses: t.losses }))
       .sort((a, b) => b.wins / Math.max(1, b.wins + b.losses) - a.wins / Math.max(1, a.wins + a.losses) || a.abbr.localeCompare(b.abbr));
@@ -61,14 +64,27 @@ export async function GET(_req: Request, ctx: { params: Promise<{ id: string }> 
       )
       .orderBy(asc(gamesT.date))
       .all();
-    const teamAbbr = new Map(teamRows.map((t) => [shortId(t.id), t.abbr] as const));
-    const teamNameOf = new Map(teamRows.map((t) => [shortId(t.id), `${t.city} ${t.name}`] as const));
+    const teamAbbr = new Map(standingsRows.map((t) => [shortId(t.id), t.abbr] as const));
+    const teamNameOf = new Map(standingsRows.map((t) => [shortId(t.id), `${t.city} ${t.name}`] as const));
     const recOf = (tid: string) => {
-      const t = teamRows.find((x) => shortId(x.id) === tid);
+      const t = standingsRows.find((x) => shortId(x.id) === tid);
       return t ? `${t.wins}-${t.losses}` : "?-?";
     };
 
     const finals = myGames.filter((g) => g.status === "FINAL");
+    const playoffRecord = finals
+      .filter((g) => g.type === "PLAYOFF")
+      .reduce((r, g) => {
+        const home = g.homeTeamId === userTeamFull;
+        const mine = (home ? g.homeScore : g.awayScore) ?? 0;
+        const opp = (home ? g.awayScore : g.homeScore) ?? 0;
+        if (mine > opp) r.wins++;
+        else r.losses++;
+        return r;
+      }, { wins: 0, losses: 0 });
+    const playoffSeries = (state.playoffs?.series ?? [])
+      .filter((s) => s.aTeamId === teamShort || s.bTeamId === teamShort)
+      .map((s) => ({ round: s.round, opponent: s.aTeamId === teamShort ? s.bTeamId : s.aTeamId, score: s.aTeamId === teamShort ? `${s.winsA}-${s.winsB}` : `${s.winsB}-${s.winsA}`, done: s.done }));
     const recentGames = finals.slice(-5).reverse().map((g) => {
       const home = g.homeTeamId === userTeamFull;
       const my = (home ? g.homeScore : g.awayScore) ?? 0;
@@ -274,6 +290,9 @@ export async function GET(_req: Request, ctx: { params: Promise<{ id: string }> 
         conference: team.conference,
         wins: team.wins,
         losses: team.losses,
+        regularSeasonRecord: `${team.wins}-${team.losses}`,
+        playoffRecord: `${playoffRecord.wins}-${playoffRecord.losses}`,
+        playoffSeries,
         phase: save.phase,
         currentDate: save.currentDate,
         season: save.season,

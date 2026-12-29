@@ -1,8 +1,9 @@
 // Trade rules: legal passes, illegal blocked, God Mode explicitly allows.
 // Salary & asset conservation.
 import { beforeAll, describe, expect, it } from "vitest";
-import { createSave, executeTrade, validateTradeOnServer, getTeamAssets, loadLeagueState, requestTradeOffers } from "@/server/engine";
+import { createSave, executeTrade, validateTradeOnServer, getTeamAssets, loadLeagueState, requestTradeOffers, getSave, listTradeNegotiations, counterTradeNegotiation, acceptTradeNegotiation, rejectTradeNegotiation } from "@/server/engine";
 import { capSnapshot, salaryMatching } from "@/domain/salary";
+import { playerValue, TRADE_FINDER_PREMIUM_CAP } from "@/domain/trade";
 import type { TradeParty } from "@/domain/types";
 
 let saveId: string;
@@ -250,6 +251,11 @@ describe("Trade offer collection (征集报价)", () => {
       expect(o.givesLabeled.length).toBeGreaterThan(0);
       expect(o.verdict.accept).toBe(true);
       expect(o.givesLabeled.every((a) => a.label && a.label.length > 0)).toBe(true);
+      expect(o.verdict.teamPhase).toBeTypeOf("string");
+      expect(o.verdict.salaryImpact?.before).toBeTypeOf("number");
+      expect(o.verdict.salaryImpact?.after).toBeTypeOf("number");
+      expect(o.verdict.demand).toBeUndefined();
+      expect(o.verdict.counterGuidance).toContain("确认");
       // Adopting the offer must produce a fully legal trade.
       const parties = [
         { teamId: offerUserTeam, gives: [{ kind: "PLAYER" as const, id: candidate.id }], receives: o.gives },
@@ -267,6 +273,17 @@ describe("Trade offer collection (征集报价)", () => {
     expect(JSON.stringify(a)).toBe(JSON.stringify(b));
   });
 
+  it("keeps star Trade Finder premiums inside a bounded market envelope", () => {
+    const star = rosterOfOffer(offerUserTeam).find((p) => p.ratings.overall >= 84 && !(p.contract as unknown as { noTrade?: boolean }).noTrade);
+    if (!star) return;
+    const offers = requestTradeOffers(offerSaveId, [{ kind: "PLAYER", id: star.id }]).offers;
+    const marketValue = playerValue(star as never, getSave(offerSaveId)!.season).value;
+    const maxPremium = TRADE_FINDER_PREMIUM_CAP.star;
+    for (const offer of offers) {
+      expect(offer.userNetValue).toBeLessThanOrEqual(marketValue * (1 + maxPremium) - marketValue + 0.75);
+    }
+  });
+
   it("rejects no-trade players up front", () => {
     const noTrade = rosterOfOffer(offerUserTeam).find((p) => (p.contract as unknown as { noTrade?: boolean }).noTrade);
     if (!noTrade) return; // roster may have no no-trade contracts
@@ -277,6 +294,51 @@ describe("Trade offer collection (征集报价)", () => {
     const otherTeam = loadLeagueState(offerSaveId).teams.find((t) => t.id !== offerUserTeam)!.id;
     const otherPlayer = rosterOfOffer(otherTeam)[0];
     expect(() => requestTradeOffers(offerSaveId, [{ kind: "PLAYER", id: otherPlayer.id }])).toThrow(/不在你的阵容中/);
+  });
+});
+
+describe("Trade Finder negotiation lifecycle", () => {
+  async function makeOffer() {
+    const s = await createSave({ name: "谈判测试", seed: 424243 });
+    const state = loadLeagueState(s.saveId);
+    const team = state.teams[0].id;
+    const candidate = state.players
+      .filter((p) => p.teamId === team && !(p.contract as unknown as { noTrade?: boolean }).noTrade)
+      .sort((a, b) => (a.contract.years[0]?.salary ?? 0) - (b.contract.years[0]?.salary ?? 0))
+      .find((p) => (p.contract.years[0]?.salary ?? 0) >= 5) ?? state.players.find((p) => p.teamId === team)!;
+    const result = requestTradeOffers(s.saveId, [{ kind: "PLAYER", id: candidate.id }]);
+    expect(result.offers.length).toBeGreaterThan(0);
+    return { saveId: s.saveId, team, candidate, offer: result.offers[0] };
+  }
+
+  it("persists a bounded, idempotent negotiation for every Trade Finder offer", async () => {
+    const first = await makeOffer();
+    const second = requestTradeOffers(first.saveId, [{ kind: "PLAYER", id: first.candidate.id }]);
+    expect(JSON.stringify(first.offer)).toBe(JSON.stringify(second.offers[0]));
+    const negotiations = listTradeNegotiations(first.saveId);
+    const item = negotiations.find((n) => n.id === first.offer.negotiationId)!;
+    expect(item.status).toBe("OPEN");
+    expect(item.round).toBe(1);
+    expect(item.maxRounds).toBe(3);
+    expect(item.aiGivesNames.length).toBeGreaterThan(0);
+  });
+
+  it("requires a legal package before a counter can consume a negotiation round", async () => {
+    const { saveId, offer } = await makeOffer();
+    expect(() => counterTradeNegotiation(saveId, offer.negotiationId!, { gives: [], receives: offer.gives })).toThrow(/必须包含/);
+    expect(listTradeNegotiations(saveId).find((n) => n.id === offer.negotiationId)?.round).toBe(1);
+  });
+
+  it("lets the GM reject or accept an offer through explicit terminal states", async () => {
+    const rejected = await makeOffer();
+    const reject = rejectTradeNegotiation(rejected.saveId, rejected.offer.negotiationId!);
+    expect(reject.status).toBe("REJECTED");
+    expect(listTradeNegotiations(rejected.saveId).find((n) => n.id === rejected.offer.negotiationId)?.status).toBe("REJECTED");
+
+    const accepted = await makeOffer();
+    const result = acceptTradeNegotiation(accepted.saveId, accepted.offer.negotiationId!);
+    expect(result.accepted).toBe(true);
+    expect(listTradeNegotiations(accepted.saveId).find((n) => n.id === accepted.offer.negotiationId)?.status).toBe("ACCEPTED");
   });
 });
 

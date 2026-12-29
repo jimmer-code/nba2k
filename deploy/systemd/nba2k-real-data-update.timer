@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily NBA2K real-data refresh timer
+
+[Timer]
+OnCalendar=*-*-* 04:30:00 UTC
+Persistent=true
+RandomizedDelaySec=15min
+Unit=nba2k-real-data-update.service
+
+[Install]
+WantedBy=timers.target

@@ -52,7 +52,7 @@ export async function GET(req: Request, ctx: { params: Promise<{ id: string }> }
       role: p.role,
       satisfaction: p.satisfaction,
       injury: p.injury,
-      development: p.development,
+      development: { trajectory: p.development.trajectory, growthLeft: p.development.growthLeft, lastDelta: p.development.lastDelta },
       stamina: p.stamina,
       baselineStats: p.baselineStats ?? null,
       source: p.source,

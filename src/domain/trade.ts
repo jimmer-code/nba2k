@@ -1,11 +1,11 @@
-// Trade engine: asset valuation, league rule validation, and AI GM verdicts.
+// Trade engine: market model, league rule validation, and AI GM verdicts.
 // Deterministic and pure. Rule params come from salary.ts (NBA-SIM CBA v1.2).
 
 import { CBA, capSnapshot, round2, salaryMatching, contractEndSeason, salaryForSeason, type CapSnapshot } from "./salary";
 import { rngFor } from "./rng";
-import type { PlayerRatings, TradeParty, TradeProposal, TradeRuleIssue, TradeValidation, AiGmVerdict, TeamPhase, Contract } from "./types";
+import type { PlayerRatings, TradeParty, TradeProposal, TradeRuleIssue, TradeValidation, AiGmVerdict, TeamPhase, Contract, TradeDemand, TradeDemandAsset } from "./types";
 
-export const TRADE_RULES_VERSION = `${CBA.version} / TRADE-RULES v1.0`;
+export const TRADE_RULES_VERSION = `${CBA.version} / TRADE-RULES v1.1`;
 
 export interface TradePlayer {
   id: string;
@@ -43,6 +43,59 @@ export interface TradeTeam {
   deadMoney?: number;
 }
 
+export type TradePosture = "WIN_NOW" | "BALANCED" | "LOW_COST" | "ASSET_ACCUMULATION";
+
+export interface TradeStrategy {
+  posture: TradePosture;
+  description: string;
+  pickMultiplier: number;
+  youthMultiplier: number;
+  veteranMultiplier: number;
+  protectsYoungCore: boolean;
+}
+
+/** Translate a phase into the assets that team actually wants to move. */
+export function tradeStrategyFor(team: TradeTeam): TradeStrategy {
+  switch (team.aiPhase) {
+    case "CONTENDER":
+      return {
+        posture: "WIN_NOW",
+        description: "争冠队：愿意用未来首轮和到期合同换即战力，但保护核心和年轻高潜",
+        pickMultiplier: 0.78,
+        youthMultiplier: 0.9,
+        veteranMultiplier: 1.12,
+        protectsYoungCore: true,
+      };
+    case "PLAYOFF":
+      return {
+        posture: "BALANCED",
+        description: "季后赛队：补明确短板，最多有限透支首轮，保持轮换弹性",
+        pickMultiplier: 1,
+        youthMultiplier: 1,
+        veteranMultiplier: 1,
+        protectsYoungCore: true,
+      };
+    case "BUBBLE":
+      return {
+        posture: "LOW_COST",
+        description: "附加赛边缘队：优先低成本轮换和可控合同，不为短期胜场重押未来",
+        pickMultiplier: 1.16,
+        youthMultiplier: 1.12,
+        veteranMultiplier: 0.9,
+        protectsYoungCore: true,
+      };
+    case "REBUILD":
+      return {
+        posture: "ASSET_ACCUMULATION",
+        description: "重建队：出售老将和到期合同，索要年轻人、首轮签和薪资空间",
+        pickMultiplier: 1.55,
+        youthMultiplier: 1.3,
+        veteranMultiplier: 0.72,
+        protectsYoungCore: true,
+      };
+  }
+}
+
 export interface Valuation {
   kind: "PLAYER" | "PICK";
   id: string;
@@ -64,7 +117,7 @@ export function ageMultiplier(age: number): number {
 /**
  * Need premium (需求溢价): how much MORE a team is willing to value an
  * incoming player. Two components:
- *  - 球星溢价: 70+ 天赋是稀缺品，争冠/季后赛球队愿意「多换一」付出合计估值
+ *  - 球星溢价: 70+ 天赋是稀缺品，争冠/季后赛球队愿意「多换一」付出更完整的回报包
  *    高于球星单卡的包（与现实联盟一致）；
  *  - 位置需求溢价: 补强薄弱位置的加价。
  * 边缘球员（overall < 60）无任何溢价，防止垃圾合同被炒高。球星溢价封顶 +100%，
@@ -101,15 +154,15 @@ export function playerValue(p: TradePlayer, season: number): Valuation {
   let contractNote = "";
   if (productionPerM < 0.15) {
     v *= 0.85;
-    contractNote = `合同偏贵（${salary.toFixed(1)}M/赛季，评分 ${r.overall}）压低交易价值`;
+    contractNote = `合同偏贵（${salary.toFixed(1)}M/赛季，评分 ${r.overall}）降低交易吸引力`;
   } else if (productionPerM > 0.8) {
     v *= 1.12;
-    contractNote = `高性价比合同（${salary.toFixed(1)}M/赛季）提升交易价值`;
+    contractNote = `高性价比合同（${salary.toFixed(1)}M/赛季）提升交易吸引力`;
   }
   const yearsLeft = Math.max(0, contractEndSeason(p.contract) - season);
   if (yearsLeft === 0) {
     v *= 0.8;
-    contractNote = "到期合同（价值打折但方便清空间）";
+    contractNote = "到期合同（回报条件打折但方便清空间）";
   }
   if (p.contract.noTrade) v *= 0.7;
 
@@ -144,14 +197,14 @@ export function pickValue(pick: TradePick, season: number): Valuation {
     v *= 0.85;
     breakdown.push(`前 ${pick.protection.x} 保护 ×0.85`);
   }
-  breakdown.push("选秀权价值由顺位区间、年份与保护条款决定");
+  breakdown.push("选秀权条件由顺位区间、年份与保护条款决定");
   return { kind: "PICK", id: pick.id, name: `${pick.year} ${pick.round === 1 ? "首轮" : "次轮"}签`, value: round2(v), breakdown };
 }
 
 /**
  * Validate a trade against league rules. Supports 2-3 team trades.
  * Rules: roster size 13-15, salary matching bands, no-trade clauses,
- * Stepien rule (own future 1sts in consecutive years), single-appearance,
+ * pick trading horizon, single-appearance,
  * recently-signed restriction (Dec-15 rule: a player signed this season
  * can't be traded until Dec 15).
  */
@@ -278,39 +331,9 @@ export function validateTrade(proposal: TradeProposal, teams: TradeTeam[], seaso
       issues.push({ code: "APRON_AGGREGATION", severity: "BLOCKER", message: `${team.abbr} 超第二土豪线：不得在交易中打包送出多名球员` });
     }
 
-    // Stepien rule — STATEFUL: sending out an own future 1st must not leave
-    // the team without ANY first-round pick (own or acquired) in consecutive
-    // years. A team that already dealt its 2028 first can't then send its
-    // 2029 — the check looks at post-trade holdings, not just this deal.
-    // Protected picks are exempt as the trigger — protection exists
-    // precisely to allow trading them.
-    if (CBA.stepienRule) {
-      const recvPicks = party.receives.filter((a) => a.kind === "PICK").map((a) => pickById.get(a.id)).filter((p): p is RegPick => !!p);
-      const giveIds = new Set(givePicks.map((p) => p.id));
-      const holdsFirst = (year: number): boolean => {
-        if (year <= season) return true; // current year's pick is settled
-        if (year > season + CBA.pickTradeYears) return true; // beyond tradable horizon — can't have been dealt
-        return (
-          team.picks.some((pk) => pk.round === 1 && pk.year === year && pk.status === "OWNED" && !giveIds.has(pk.id)) ||
-          recvPicks.some((pk) => pk.round === 1 && pk.year === year)
-        );
-      };
-      for (const pk of givePicks) {
-        if (pk.round !== 1 || pk.originalTeamId !== party.teamId || pk.year <= season) continue;
-        if (pk.protection && pk.protection.type !== "NONE") continue;
-        if (holdsFirst(pk.year)) continue; // kept or acquired another first that year
-        if (!holdsFirst(pk.year - 1) || !holdsFirst(pk.year + 1)) {
-          issues.push({
-            code: "STEPIEN",
-            severity: "BLOCKER",
-            message: `${team.abbr} 违反 Stepien 规则：送出 ${pk.year} 年首轮后将连续两年没有首轮签`,
-          });
-        }
-      }
-      for (const pk of givePicks) {
-        if (pk.year > season + CBA.pickTradeYears) {
-          issues.push({ code: "PICK_WINDOW", severity: "BLOCKER", message: `选秀权最多交易未来 ${CBA.pickTradeYears} 年内的签` });
-        }
+    for (const pk of givePicks) {
+      if (pk.year > season + CBA.pickTradeYears) {
+        issues.push({ code: "PICK_WINDOW", severity: "BLOCKER", message: `选秀权最多交易未来 ${CBA.pickTradeYears} 年内的签` });
       }
     }
 
@@ -334,9 +357,11 @@ export function aiEvaluateTrade(
   proposal: TradeProposal,
   teams: TradeTeam[],
   season: number,
+  now?: { phase?: string; date?: string },
 ): AiGmVerdict {
   const team = teams.find((t) => t.id === party.teamId);
   if (!team) return { accept: false, valueDelta: 0, feedback: "评估失败：球队数据缺失", reasons: [] };
+  const strategy = tradeStrategyFor(team);
 
   const findPlayerGlobally = (id: string): TradePlayer | undefined => {
     for (const t of teams) {
@@ -359,24 +384,21 @@ export function aiEvaluateTrade(
       if (!p) return { name: `?(${a.id})`, value: 0, breakdown: [] as string[] };
       const base = playerValue(p, season);
       const premium = needPremium(team, p);
+      const ageMultiplier = p.age <= 24 ? strategy.youthMultiplier : p.age >= 28 ? strategy.veteranMultiplier : 1;
+      const strategicValue = round2(base.value * ageMultiplier);
       if (premium > 0) {
         return {
           name: base.name,
-          value: round2(base.value * (1 + premium)),
-          breakdown: [...base.breakdown, `位置需求溢价 +${Math.round(premium * 100)}%（${team.abbr} 需要他）`],
+          value: round2(strategicValue * (1 + premium)),
+          breakdown: [...base.breakdown, `球队方向调整 ×${ageMultiplier.toFixed(2)}`, `位置需求溢价 +${Math.round(premium * 100)}%（${team.abbr} 需要他）`],
         };
       }
-      return base;
+      return { ...base, value: strategicValue, breakdown: [...base.breakdown, `球队方向调整 ×${ageMultiplier.toFixed(2)}`] };
     }
     const pk = findPickGlobally(a.id);
     if (!pk) return { name: `?(${a.id})`, value: 0, breakdown: [] as string[] };
     const base = pickValue(pk, season);
-    // Rebuilders covet future assets: a first is worth ~50% more to a team
-    // stocking up for tomorrow than to a team trying to win today.
-    if (team.aiPhase === "REBUILD") {
-      return { ...base, value: round2(base.value * 1.5), breakdown: [...base.breakdown, "重建期选秀权溢价 ×1.5"] };
-    }
-    return base;
+    return { ...base, value: round2(base.value * strategy.pickMultiplier), breakdown: [...base.breakdown, `${strategy.description}：选秀权估值 ×${strategy.pickMultiplier}`] };
   });
   const outgoing = party.gives.map((a) => {
     if (a.kind === "PLAYER") {
@@ -390,14 +412,54 @@ export function aiEvaluateTrade(
   const inV = incoming.reduce((a, v) => a + v.value, 0);
   const outV = outgoing.reduce((a, v) => a + v.value, 0);
   const delta = round2(inV - outV);
-
   const reasons: string[] = [];
-  for (const v of incoming) reasons.push(`收到 ${v.name}：估值 ${v.value} 点`);
-  for (const v of outgoing) reasons.push(`送出 ${v.name}：估值 ${v.value} 点`);
+
+  const incomingPlayers = party.receives
+    .filter((a): a is Extract<typeof a, { kind: "PLAYER" }> => a.kind === "PLAYER")
+    .map((a) => findPlayerGlobally(a.id))
+    .filter((p): p is TradePlayer => !!p);
+  const outgoingPlayers = party.gives
+    .filter((a): a is Extract<typeof a, { kind: "PLAYER" }> => a.kind === "PLAYER")
+    .map((a) => team.players.find((p) => p.id === a.id))
+    .filter((p): p is TradePlayer => !!p);
+  const incomingSalary = round2(incomingPlayers.reduce((sum, p) => sum + salaryForSeason(p.contract, 0), 0));
+  const outgoingSalary = round2(outgoingPlayers.reduce((sum, p) => sum + salaryForSeason(p.contract, 0), 0));
+  const incomingFuture = incomingPlayers.some((p) => p.age <= 24 && p.ratings.overall >= 70) || party.receives.some((a) => a.kind === "PICK");
+  const incomingCurrent = incomingPlayers.some((p) => p.age >= 26 && p.ratings.overall >= 76);
+  const outgoingYoungCore = outgoingPlayers.filter((p) => p.age <= 24 && p.ratings.overall >= 72 && (p.satisfaction ?? 70) >= 35);
+  const outgoingFirsts = party.gives.filter((a) => a.kind === "PICK").filter((a) => team.picks.find((p) => p.id === a.id)?.round === 1).length;
+  const beforeCap = capSnapshot(
+    team.players.map((p) => ({ contract: p.contract })),
+    team.players.length,
+    team.deadMoney ?? 0,
+    season,
+  );
+  const afterPlayers = [...team.players.filter((p) => !outgoingPlayers.some((out) => out.id === p.id)), ...incomingPlayers];
+  const afterCap = capSnapshot(
+    afterPlayers.map((p) => ({ contract: p.contract })),
+    afterPlayers.length,
+    team.deadMoney ?? 0,
+    season,
+  );
+  const salaryFlags: string[] = [];
+  if (!beforeCap.overTax && afterCap.overTax) salaryFlags.push("交易后进入奢侈税区");
+  if (!beforeCap.overFirstApron && afterCap.overFirstApron) salaryFlags.push("交易后越过第一土豪线");
+  if (!beforeCap.overSecondApron && afterCap.overSecondApron) salaryFlags.push("交易后越过第二土豪线");
+  if (afterCap.overSecondApron) salaryFlags.push("第二土豪线球队不能用聚合薪资放大交易");
+
+  const positionNeeds = (["PG", "SG", "SF", "PF", "C"] as const).filter((position) => {
+    const count = afterPlayers.filter((p) => p.position === position).length;
+    return count <= 2 && incomingPlayers.some((p) => p.position === position);
+  });
+  if (positionNeeds.length) reasons.push(`交易后 ${positionNeeds.join("、")} 仍是薄弱位置`);
+  if (salaryFlags.length) reasons.push(...salaryFlags);
+
+  for (const v of incoming) reasons.push(`对方收到 ${v.name}`);
+  for (const v of outgoing) reasons.push(`对方送出 ${v.name}`);
 
   // Phase-based tolerance: contenders accept smaller wins; rebuilders hoard picks.
   const threshold =
-    team.aiPhase === "CONTENDER" ? -1 : team.aiPhase === "PLAYOFF" ? 0 : team.aiPhase === "BUBBLE" ? 2 : 4;
+    strategy.posture === "WIN_NOW" ? -1 : strategy.posture === "BALANCED" ? 0 : strategy.posture === "LOW_COST" ? 2 : 5;
   // Risk tolerance shifts threshold slightly.
   let tol = threshold - (team.aiRisk - 0.5) * 4;
 
@@ -408,26 +470,109 @@ export function aiEvaluateTrade(
   const inStar = Math.max(0, ...party.receives.filter((a) => a.kind === "PLAYER").map((a) => findPlayerGlobally(a.id)?.ratings.overall ?? 0));
   if (outStar >= 84 && inStar < outStar) {
     tol += outStar >= 88 ? 16 : 9;
-    reasons.push(`送出 ${outStar} 评分球星要求超额回报（门槛 +${outStar >= 88 ? 16 : 9}）`);
+    reasons.push(`送出 ${outStar} 评分球星，对方要求明显高于普通回报`);
+  }
+  if (strategy.posture === "ASSET_ACCUMULATION" && outgoingYoungCore.length > 0 && !inStar) {
+    tol += 8;
+    reasons.push("重建队不会轻易送走年轻核心，除非回报包含球星");
+  }
+  if (strategy.posture === "ASSET_ACCUMULATION" && outgoingFirsts > 0 && !inStar) {
+    tol += 6;
+    reasons.push("重建队要囤首轮，不会用未来签换普通即战力");
+  }
+  if (strategy.posture === "WIN_NOW" && !incomingCurrent && outgoingPlayers.some((p) => p.ratings.overall >= 78)) {
+    tol += 5;
+    reasons.push("争冠队不会用轮换球员只换远期资产");
+  }
+  if (strategy.posture === "ASSET_ACCUMULATION" && outgoingPlayers.some((p) => p.age >= 27) && !incomingFuture) {
+    tol += 7;
+    reasons.push("出售老将的重建队需要年轻人或未来选秀权");
   }
   const accept = delta >= tol;
 
-  const incomingStars = party.receives.filter((a) => {
-    const p = findPlayerGlobally(a.id);
-    return p && p.role === "STAR";
-  }).length;
-
+  const userParty = proposal.parties.find((p) => p.teamId !== party.teamId);
+  const userTeam = userParty ? teams.find((t) => t.id === userParty.teamId) : undefined;
+  const alreadyOffered = new Set((userParty?.gives ?? []).map((a) => a.id));
+  const labelAsset = (asset: { kind: "PLAYER" | "PICK"; id: string }, owner: TradeTeam): string => {
+    if (asset.kind === "PLAYER") return owner.players.find((p) => p.id === asset.id)?.name ?? asset.id;
+    const pick = owner.picks.find((p) => p.id === asset.id);
+    return pick ? `${pick.year} 年${pick.round === 1 ? "首轮" : "次轮"}签` : asset.id;
+  };
+  const demandAssets: TradeDemandAsset[] = [];
+  if (!accept && userTeam) {
+    const legalAddition = (assets: { kind: "PLAYER" | "PICK"; id: string }[]) => validateTrade({
+      ...proposal,
+      parties: proposal.parties.map((p) => ({
+        ...p,
+        gives: p.teamId === userTeam.id ? [...p.gives, ...assets] : p.gives,
+        receives: p.teamId === team.id ? [...p.receives, ...assets] : p.receives,
+      })),
+    }, teams, season, now).legal;
+    const availablePicks = userTeam.picks
+      .filter((p) => p.status === "OWNED" && !alreadyOffered.has(p.id) && legalAddition([{ kind: "PICK", id: p.id }]))
+      .sort((a, b) => (a.round - b.round) || (a.year - b.year));
+    const availablePlayers = userTeam.players
+      .filter((p) => !p.contract.noTrade && !alreadyOffered.has(p.id) && legalAddition([{ kind: "PLAYER", id: p.id }]))
+      .sort((a, b) => {
+        const aYouth = a.age <= 25 ? 8 : 0;
+        const bYouth = b.age <= 25 ? 8 : 0;
+        const aPotential = a.ratings.potential ?? a.ratings.overall;
+        const bPotential = b.ratings.potential ?? b.ratings.overall;
+        return (bYouth + bPotential + b.ratings.overall) - (aYouth + aPotential + a.ratings.overall);
+      });
+    const preferPick = strategy.posture === "ASSET_ACCUMULATION" || outStar >= 84;
+    const chosen = preferPick ? availablePicks[0] : availablePlayers.find((p) => p.role === "STARTER" || p.role === "ROTATION") ?? availablePicks[0];
+    if (chosen) {
+      demandAssets.push({
+        kind: "year" in chosen ? "PICK" : "PLAYER",
+        id: chosen.id,
+        label: labelAsset({ kind: "year" in chosen ? "PICK" : "PLAYER", id: chosen.id }, userTeam),
+      });
+    }
+    const second = availablePicks.find((p) => !demandAssets.some((a) => a.id === p.id) && legalAddition([...demandAssets, { kind: "PICK", id: p.id }]));
+    if (preferPick && second) {
+      demandAssets.push({ kind: "PICK", id: second.id, label: labelAsset({ kind: "PICK", id: second.id }, userTeam) });
+    }
+  }
+  const alternatives = demandAssets.length
+    ? ["加入 " + demandAssets.map((a) => a.label).join("、") + " 的完整方案已通过交易规则校验，是否接受仍需重新评估"]
+    : ["当前没有找到可直接加入的合法资产；需要重组完整包裹或更换交易对象"];
+  const demand: TradeDemand | undefined = accept
+    ? undefined
+    : {
+        message: demandAssets.length
+          ? `这份报价我们不接受。我们愿意继续谈，但需要你加入 ${demandAssets.map((a) => a.label).join("和")}；如果这几项不方便，请按下面的替代方案调整。`
+          : "这份报价我们不接受，当前无法在保持原包裹的情况下给出合法加码条件，请重组包裹或更换目标。",
+        requestedAssets: demandAssets,
+        alternatives,
+      };
   let feedback: string;
   if (accept) {
-    feedback = delta > 8 ? `我的球探部门认为这笔交易明显对我们有利，成交。` : `价值基本对等，我们愿意推进这笔交易。`;
-    if (team.aiPhase === "REBUILD" && incoming.some((v) => (v as Valuation).kind === "PICK")) feedback = "重建期的我们永远需要选秀权，这笔可以谈。";
+    feedback = delta > 8 ? "对方经理认为这套条款符合球队计划，可以成交。" : "对方经理认为双方条件基本匹配，可以继续确认。";
+    if (strategy.posture === "ASSET_ACCUMULATION" && incoming.some((v) => (v as Valuation).kind === "PICK")) feedback = "重建计划需要选秀权，对方经理愿意推进这笔交易。";
   } else {
-    feedback = `从价值上看我们亏了 ${Math.abs(delta).toFixed(1)} 点。`;
-    if (team.aiPhase === "REBUILD") feedback += "我们正在重建，需要更多未来资产作为补偿。";
-    else if (incomingStars > 0) feedback += "球星不是问题，问题是代价。";
-    else feedback += "拿更接近的报价回来谈。";
+    feedback = demand?.message ?? "对方经理暂时不接受这份报价。";
   }
-  return { accept, valueDelta: delta, feedback, reasons };
+  const counterGuidance = accept ? "对方经理同意当前条款，可以确认成交。" : demand?.message;
+  return {
+    accept,
+    valueDelta: delta,
+    feedback,
+    reasons,
+    teamPhase: team.aiPhase,
+    positionNeeds,
+    salaryImpact: {
+      outgoing: outgoingSalary,
+      incoming: incomingSalary,
+      delta: round2(incomingSalary - outgoingSalary),
+      before: beforeCap.totalSalary,
+      after: afterCap.totalSalary,
+      capSpaceAfter: afterCap.capSpace,
+      flags: salaryFlags,
+    },
+    counterGuidance,
+    demand,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -456,6 +601,18 @@ export interface GeneratedOffer {
 }
 
 const ROLE_EXPENDABILITY: Record<string, number> = { BENCH: 0, ROTATION: 1, SIXTH_MAN: 2, STARTER: 3, STAR: 4, STASH: 0 };
+
+/**
+ * A need premium makes a team more willing to pursue a player, but it is not
+ * an instruction to hand over an unlimited package.  Historical NBA trades
+ * can overpay for a star, yet the return normally stays within a bounded
+ * package premium.  Keep the cap explicit so Trade Finder cannot turn the
+ * AI's internal need score into a free asset generator.
+ */
+export const TRADE_FINDER_PREMIUM_CAP = {
+  star: 0.35,
+  nonStar: 0.18,
+} as const;
 
 /** Salary the responding team must send so the matching band passes. */
 function minSalaryOut(salaryRecv: number, snap: CapSnapshot): number {
@@ -506,10 +663,11 @@ export function generateTradeOffers(
 
   for (const team of teams) {
     if (team.id === userTeamId) continue;
+    const strategy = tradeStrategyFor(team);
     const snap = capSnapshot(team.players.map((p) => ({ contract: p.contract })), team.players.length, team.deadMoney ?? 0, season);
     const minOut = minSalaryOut(salaryRecv, snap);
 
-    const phaseTol = team.aiPhase === "CONTENDER" ? -1 : team.aiPhase === "PLAYOFF" ? 0 : team.aiPhase === "BUBBLE" ? 2 : 4;
+    const phaseTol = team.aiPhase === "CONTENDER" ? -2 : team.aiPhase === "PLAYOFF" ? 0 : team.aiPhase === "BUBBLE" ? 2 : 5;
     const tol = phaseTol - (team.aiRisk - 0.5) * 4;
     // The team pays a need premium for the user's players — the same premium
     // aiEvaluateTrade applies, so the builder and the verdict stay consistent.
@@ -517,7 +675,15 @@ export function generateTradeOffers(
       userPackage.players.reduce((a, p) => a + playerValue(p, season).value * (1 + needPremium(team, p)), 0) +
         userPackage.picks.reduce((a, pk) => a + pickValue(pk, season).value, 0),
     );
-    const budget = round2(offerVForTeam - tol);
+    // Need-adjusted value is used for interest, while the package itself is
+    // bounded against the unadjusted market value. This keeps offers
+    // competitive without making a one-player star package return a star plus
+    // multiple premium picks every time.
+    const premiumCap = offeredHasStar ? TRADE_FINDER_PREMIUM_CAP.star : TRADE_FINDER_PREMIUM_CAP.nonStar;
+    const packageCeiling = round2(offerV * (1 + premiumCap));
+    // Phase tolerance can make a team more willing to pay, but it must never
+    // lift the user-facing package above the explicit market premium cap.
+    const budget = round2(Math.min(packageCeiling, offerVForTeam - tol));
     const premiumPlayer = userPackage.players.find((p) => needPremium(team, p) > 0);
 
     // Roster bounds for BOTH sides: their after −out +inCount, and the user's
@@ -537,10 +703,15 @@ export function generateTradeOffers(
     // excluded. Jittered by the save seed so teams vary but runs are stable.
     const eligible = team.players
       .filter((p) => !p.contract.noTrade)
+      .filter((p) => strategy.posture !== "ASSET_ACCUMULATION" || p.age > 24 || p.ratings.overall < 72 || offeredHasStar)
       .map((p) => ({
         p,
         v: playerValue(p, season),
-        order: (ROLE_EXPENDABILITY[p.role] ?? 2) * 100 - p.ratings.overall + rng.float(0, 6),
+        order:
+          (ROLE_EXPENDABILITY[p.role] ?? 2) * 100 - p.ratings.overall +
+          (strategy.posture === "ASSET_ACCUMULATION" && p.age >= 27 ? -22 : 0) +
+          (strategy.posture === "WIN_NOW" && p.age <= 24 && p.ratings.overall >= 74 ? 18 : 0) +
+          rng.float(0, 6),
       }))
       .sort((a, b) => a.order - b.order);
 
@@ -609,23 +780,12 @@ export function generateTradeOffers(
       if (chosen.length === 0 || chosen.length > maxOut || pkgSal < minOut) continue;
       if (salaryRecv > 0 && !salaryMatching(salaryRecv, pkgSal, userSnap).ok) continue; // user's real band
 
-      // Sweeten with future picks (up to one 1st + one 2nd) while the value
-      // budget allows — picks don't count against roster size, so they are the
-      // classic filler in star swaps. Stepien-safe: at most one own 1st.
+      // Picks do not use roster slots; add up to two within the value budget.
       const addedPicks: { pk: TradePick; v: Valuation }[] = [];
-      if (ownedPicks.length > 0 && (team.aiPhase !== "REBUILD" || offeredHasStar || rng.chance(0.45))) {
-        let firstAdded = false;
-        let secondAdded = false;
+      if (ownedPicks.length > 0 && (strategy.posture !== "ASSET_ACCUMULATION" || offeredHasStar || rng.chance(0.15))) {
         for (const o of ownedPicks) {
           if (addedPicks.length >= 2) break;
           if (pkgVal + o.v.value > budget) continue;
-          if (o.pk.round === 1) {
-            if (firstAdded) continue;
-            firstAdded = true;
-          } else {
-            if (secondAdded) continue;
-            secondAdded = true;
-          }
           pkgVal = round2(pkgVal + o.v.value);
           addedPicks.push(o);
         }
@@ -641,7 +801,7 @@ export function generateTradeOffers(
       ];
       const validation = validateTrade({ saveId: "offers", parties }, teams, season, now);
       if (!validation.legal) continue;
-      const verdict = aiEvaluateTrade(parties[1], { saveId: "offers", parties }, teams, season);
+      const verdict = aiEvaluateTrade(parties[1], { saveId: "offers", parties }, teams, season, now);
       if (!verdict.accept) continue;
 
       const userInV = round2(pkgVal);
@@ -650,7 +810,7 @@ export function generateTradeOffers(
       for (const c of chosen) {
         if (offeredPositions.has(c.p.position)) notes.push(`${c.p.name} 补强你送出的 ${c.p.position} 位置空缺`);
       }
-      if (addedPicks.length > 0) notes.push(`${addedPicks.map((o) => o.v.name).join("、")} 作为价值补偿附上`);
+      if (addedPicks.length > 0) notes.push(`${addedPicks.map((o) => o.v.name).join("、")} 作为补偿附上`);
       if (premiumPlayer) {
         const pm = needPremium(team, premiumPlayer);
         notes.push(
@@ -659,8 +819,9 @@ export function generateTradeOffers(
             : `位置需求溢价：愿意为 ${premiumPlayer.name} 多付约 ${Math.round(pm * 100)}%`,
         );
       }
-      if (team.aiPhase === "CONTENDER" && offeredHasStar) notes.push("争冠窗口：为即战力愿意付出未来首轮");
-      if (team.aiPhase === "REBUILD") notes.push("重建期：看重你送出的资产与未来灵活性");
+      if (strategy.posture === "WIN_NOW" && offeredHasStar) notes.push("争冠窗口：为即战力愿意付出未来首轮");
+      if (strategy.posture === "ASSET_ACCUMULATION") notes.push("重建期：优先把老将换成年轻人和未来资产");
+      if (strategy.posture === "LOW_COST") notes.push("附加赛策略：只为明确短板做低成本补强");
       if (snap.overSecondApron || snap.overTax) notes.push(`薪资 ${snap.totalSalary.toFixed(1)}M 超线，需要配平`);
 
       built = { teamId: team.id, gives, userNetValue, valueDelta: verdict.valueDelta, verdict, interestNotes: notes.slice(0, 3) };

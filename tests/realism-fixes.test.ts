@@ -2,7 +2,6 @@ import { describe, expect, it } from "vitest";
 import { clearProspectCache, generateScoutingReport, runLottery } from "@/domain/draft";
 import { applyDevelopment, type LeaguePlayer, type LeagueState } from "@/domain/sim/season";
 import { maxContractValue, seasonMoney } from "@/domain/salary";
-import { validateTrade, type TradePick, type TradeTeam } from "@/domain/trade";
 
 // ---- lottery: only picks 1-4 are drawn, 5-14 keep standings order ----
 
@@ -104,58 +103,26 @@ describe("applyDevelopment: growthLeft fallback for null-potential players", () 
     expect(p.development.growthLeft).toBe(5 - spent);
   });
 
-  it("explicit potential still drives synthetic prospects and re-derives the budget", () => {
+  it("scouting estimates remain distinct from the private growth profile", () => {
     const p = mkPlayer({ ratings: { ...mkPlayer({}).ratings, potential: 85 } });
     applyDevelopment(mkState([p]));
-    expect(p.development.growthLeft).toBe(Math.max(0, 85 - p.ratings.overall));
-  });
-});
-
-// ---- Stepien: stateful check across separate trades ----
-
-const mkPick = (id: string, year: number, original: string, holder: string): TradePick => ({
-  id, year, round: 1, originalTeamId: original, holderTeamId: holder,
-  status: "OWNED", protection: null,
-});
-
-const mkTradeTeam = (id: string, picks: TradePick[]): TradeTeam => ({
-  id, abbr: id, players: [], picks, aiPhase: "PLAYOFF", aiRisk: 0.5, deadMoney: 0,
-});
-
-describe("Stepien: consecutive firsts already dealt in a prior trade still block", () => {
-  const season = 2028;
-  const now = { phase: "OFFSEASON" as const, date: `${season}-07-01` };
-
-  it("dealing the 2030 first after already dealing 2029 is a STEPIEN blocker", () => {
-    // A's 2029 first is already held by B (traded in an earlier deal — not
-    // part of this proposal). Sending out the 2030 first would leave A
-    // without a first-round pick in both 2029 and 2030.
-    const a = mkTradeTeam("A", [mkPick("a30", 2030, "A", "A"), mkPick("a31", 2031, "A", "A")]);
-    const b = mkTradeTeam("B", [mkPick("a29", 2029, "A", "B"), mkPick("b30", 2030, "B", "B")]);
-    const v = validateTrade(
-      { saveId: "s", parties: [
-        { teamId: "A", gives: [{ kind: "PLAYER", id: "pa" }, { kind: "PICK", id: "a30" }], receives: [{ kind: "PLAYER", id: "pb" }] },
-        { teamId: "B", gives: [{ kind: "PLAYER", id: "pb" }], receives: [{ kind: "PLAYER", id: "pa" }, { kind: "PICK", id: "a30" }] },
-      ] },
-      [a, b], season, now,
-    );
-    expect(v.issues.some((i) => i.code === "STEPIEN")).toBe(true);
+    expect(p.development.growthLeft).toBe(Math.max(0, p.ratings.potential! - p.ratings.overall));
+    expect(p.development.profile).toBeDefined();
   });
 
-  it("same trade is legal when the neighboring years are still owned", () => {
-    const a = mkTradeTeam("A", [mkPick("a29", 2029, "A", "A"), mkPick("a30", 2030, "A", "A"), mkPick("a31", 2031, "A", "A")]);
-    const b = mkTradeTeam("B", [mkPick("b30", 2030, "B", "B")]);
-    const v = validateTrade(
-      { saveId: "s", parties: [
-        { teamId: "A", gives: [{ kind: "PLAYER", id: "pa" }, { kind: "PICK", id: "a30" }], receives: [{ kind: "PLAYER", id: "pb" }] },
-        { teamId: "B", gives: [{ kind: "PLAYER", id: "pb" }], receives: [{ kind: "PLAYER", id: "pa" }, { kind: "PICK", id: "a30" }] },
-      ] },
-      [a, b], season, now,
-    );
-    expect(v.issues.some((i) => i.code === "STEPIEN")).toBe(false);
+  it("retains a legacy late bloomer's opportunity without revealing the hidden ceiling", () => {
+    const p = mkPlayer({
+      age: 22,
+      yearsPro: 0,
+      ratings: { ...mkPlayer({}).ratings, overall: 68, potential: 74, potentialLow: 70, potentialHigh: 80 },
+      development: { trajectory: "GROWING", growthLeft: 6, lastDelta: 0, breakoutChance: 1, breakoutCeiling: 95, breakoutTriggered: false },
+    });
+    applyDevelopment(mkState([p]));
+    expect(p.development.profile!.ceiling).toBeGreaterThanOrEqual(95);
+    expect(p.development.profile!.breakoutAge).toBeGreaterThanOrEqual(23);
+    expect(p.ratings.potential).toBeLessThan(95);
   });
 });
-
 
 describe("NBA standard maximum salary", () => {
   it.each([[0, 0.25], [6, 0.25], [7, 0.3], [9, 0.3], [10, 0.35], [20, 0.35]])("%i years of service", (years, percent) => {

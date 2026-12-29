@@ -5,6 +5,8 @@ export type Conference = "EAST" | "WEST";
 export type PlayerRole = "STAR" | "STARTER" | "SIXTH_MAN" | "ROTATION" | "BENCH" | "STASH";
 export type PlayerStatus = "ACTIVE" | "INJURED" | "FREE_AGENT" | "PROSPECT" | "RETIRED";
 export type TeamPhase = "CONTENDER" | "PLAYOFF" | "BUBBLE" | "REBUILD";
+export type DraftClassTier = "STRONG" | "NORMAL" | "WEAK";
+export type DraftClassOverride = DraftClassTier | "AUTO";
 export type SeasonPhase = "REGULAR_SEASON" | "PLAYOFFS" | "OFFSEASON" | "FREE_AGENCY" | "DRAFT";
 export type GameType = "REGULAR" | "PLAYOFF";
 
@@ -78,10 +80,23 @@ export interface InjuryState {
   severity: "MINOR" | "MODERATE" | "SEVERE";
 }
 
+export interface DevelopmentProfile {
+  ceiling: number;
+  peakAge: number;
+  growthRate: number;
+  breakoutAge: number | null;
+}
+
 export interface DevelopmentState {
   trajectory: "GROWING" | "PEAK" | "DECLINING" | "STABLE";
   growthLeft: number; // expected total remaining growth in rating points
   lastDelta: number;
+  /** Private simulation parameters; never include these in scouting/tool views. */
+  profile?: DevelopmentProfile;
+  /** Legacy class-v1 fields, retained when an existing player gets a profile. */
+  breakoutChance?: number;
+  breakoutCeiling?: number | null;
+  breakoutTriggered?: boolean;
 }
 
 export interface ScoutingReport {
@@ -90,6 +105,8 @@ export interface ScoutingReport {
   comparison: string;
   floor: number;
   ceiling: number;
+  expectedPeak: number | null;
+  confidence: number;
   note: string;
 }
 
@@ -97,6 +114,8 @@ export interface Protection {
   type: "LOTTERY_TOP_X" | "NONE";
   x: number | null; // protected top-X
   yearShift: number; // if conveyed, shifts to first unprotected year
+  /** Source ledger wording for conditional picks; rules still use type/x. */
+  description?: string;
 }
 
 export interface BoxPlayerLine {
@@ -185,11 +204,42 @@ export interface TradeValidation {
   }[];
 }
 
+export interface TradeDemandAsset {
+  kind: "PLAYER" | "PICK";
+  id: string;
+  label: string;
+}
+
+export interface TradeDemand {
+  /** The partner GM's plain-language ask for the next package. */
+  message: string;
+  /** Concrete assets from the user's roster or pick book when available. */
+  requestedAssets: TradeDemandAsset[];
+  /** Acceptable basketball alternatives when the named assets are unavailable. */
+  alternatives: string[];
+}
+
 export interface AiGmVerdict {
   accept: boolean;
   valueDelta: number; // per receiving team, positive = good for them
   feedback: string;
   reasons: string[];
+  teamPhase?: TeamPhase;
+  /** Positions that remain thin after the proposed exchange. */
+  positionNeeds?: string[];
+  /** Salary and tax-line effect from the partner's perspective. */
+  salaryImpact?: {
+    outgoing: number;
+    incoming: number;
+    delta: number;
+    before: number;
+    after: number;
+    capSpaceAfter: number;
+    flags: string[];
+  };
+  /** Concrete direction for a counter, rather than a generic rejection. */
+  counterGuidance?: string;
+  demand?: TradeDemand;
 }
 
 export type EventCategory =

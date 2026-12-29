@@ -39,6 +39,7 @@ export function extensionTerms(player: { contract: Contract; yearsPro: number; a
 export interface OfferInput {
   years: number;
   avgSalary: number;
+  option?: "TO" | null;
 }
 
 /**
@@ -67,6 +68,9 @@ export interface FaEvaluation {
   interest: number; // 0-100
   accept: boolean;
   reasons: string[];
+  minimumYears: number;
+  requiredInterest: number;
+  blockers: string[];
 }
 
 /** Does the team have room or an exception to pay this? `mleUsed` = the
@@ -121,12 +125,13 @@ export function evaluateOffer(
   // 冷市场底薪豁免：没人要的球员最后会接受一年底薪留在联盟——底薪报价
   // 不走折价拒绝线，但要球员实际接受仍然需要意愿分够。
   const minimumFallback = coldMarket && isMinimumOffer && offer.years >= 1;
+  const minimumYears = minimumFallback ? 1 : Math.ceil(Math.min(player.askingYears, CBA.maxContractYears) * 0.6);
   const moneyFloor = coldMarket ? 0.75 : 0.88;
   if (moneyRatio < moneyFloor && !minimumFallback) {
     reasons.push(
       `报价 ${offer.avgSalary.toFixed(1)}M/年 远低于要价 ${player.askingSalary.toFixed(1)}M/年（底线 ${(moneyFloor * 100).toFixed(0)}%），被直接拒绝`,
     );
-    return { interest: 10, accept: false, reasons };
+    return { interest: 10, accept: false, reasons, minimumYears, requiredInterest: 62, blockers: [...reasons] };
   }
 
   let interest = 12 + moneyRatio * 55;
@@ -156,6 +161,10 @@ export function evaluateOffer(
     interest += 10;
     reasons.push(`母队忠诚加成 +10`);
   }
+  if (offer.option === "TO") {
+    interest -= 6;
+    reasons.push("末年球队选项减少保障，加盟意愿 -6");
+  }
 
   if (minimumFallback) {
     // 底薪兜底：愿意留队的球员在无人问津时接受一年底薪，而不是退役消失。
@@ -164,10 +173,11 @@ export function evaluateOffer(
   }
 
   interest += rng.float(-5, 5);
-  interest = Math.max(0, Math.min(100, interest));
-  const yearsOk = minimumFallback ? offer.years >= 1 : offer.years >= Math.min(player.askingYears, CBA.maxContractYears) * 0.6;
-  const accept = interest >= 62 && yearsOk;
-  return { interest: Math.round(interest), accept, reasons };
+  interest = Math.round(Math.max(0, Math.min(100, interest)));
+  const blockers = [];
+  if (offer.years < minimumYears) blockers.push("合同年限不足：至少 " + minimumYears + " 年，当前 " + offer.years + " 年");
+  if (interest < 62) blockers.push("加盟意愿 " + interest + "/100，尚未达到 62；仅延长合同不会提高意愿");
+  return { interest, accept: blockers.length === 0, reasons, minimumYears, requiredInterest: 62, blockers };
 }
 
 /** AI teams generate interest in a FA (used for competition simulation). */

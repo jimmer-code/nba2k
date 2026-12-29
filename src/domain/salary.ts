@@ -24,7 +24,6 @@ export interface CbaParams {
   tradeBand1: number; // team under cap: incoming <= 150% + 100k
   tradeBand2: number; // 100-150%+100k rules for over-cap teams below apron thresholds
   taxpayerCanAggregate: boolean;
-  stepienRule: boolean; // cannot trade own future 1st in consecutive years
   pickTradeYears: number; // how many future years can be traded
   tradeDeadlineDay: number; // day index in season calendar
 }
@@ -48,7 +47,6 @@ export const CBA: CbaParams = {
   tradeBand1: 1.5,
   tradeBand2: 1.25,
   taxpayerCanAggregate: false,
-  stepienRule: true,
   pickTradeYears: 7,
   tradeDeadlineDay: 110,
 };

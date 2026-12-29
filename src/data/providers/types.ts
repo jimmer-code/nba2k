@@ -1,7 +1,7 @@
 // Data source adapter interface. All real-data adapters must fill provenance
 // metadata; records without provenance are rejected by the import pipeline.
 
-import type { SeasonStatLine } from "@/domain/types";
+import type { Protection, SeasonStatLine } from "@/domain/types";
 
 export type ProviderId = "BALLDONTLIE" | "SPORTRADAR" | "CSV_JSON" | "DEMO";
 
@@ -51,6 +51,15 @@ export interface ImportedTeamRecord {
   meta: ProvenanceMeta;
 }
 
+export interface ImportedDraftPickRecord {
+  externalId: string;
+  year: number;
+  round: 1 | 2;
+  originalTeamAbbr: string;
+  holderTeamAbbr: string;
+  protection: Protection | null;
+}
+
 /** Real observed per-game season statistics (e.g. from Wikipedia career tables). */
 export interface ImportedPerGameStats {
   season: number;
@@ -71,6 +80,8 @@ export interface ImportedPerGameStats {
 export interface ImportPayload {
   teams: ImportedTeamRecord[];
   players: ImportedPlayerRecord[];
+  draftPicks?: ImportedDraftPickRecord[];
+  draftPickMeta?: ProvenanceMeta;
 }
 
 export interface DataSourceAdapter {

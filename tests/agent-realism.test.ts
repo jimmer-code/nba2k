@@ -560,13 +560,28 @@ describe("in-season AI signings", () => {
     const db = getDb();
     const userFull = `${s.saveId}:${s.teamId.split(":").pop()}`;
     // A real FA worth signing (not just filler).
-    const fa = db
+    let fa = db
       .select()
       .from(playersT)
       .where(and(eq(playersT.saveId, s.saveId), eq(playersT.status, "FREE_AGENT")))
       .all()
       .filter((p) => p.teamId === null)
       .sort((a, b) => b.ratings.overall - a.ratings.overall)[0];
+    // Current real roster snapshots may contain no spare contract slots. Keep
+    // this mechanics test independent from that changing market size by
+    // releasing one rotation player into the free-agent pool.
+    if (!fa) {
+      const fallback = db
+        .select()
+        .from(playersT)
+        .where(and(eq(playersT.saveId, s.saveId), eq(playersT.status, "ACTIVE")))
+        .all()
+        .sort((a, b) => b.ratings.overall - a.ratings.overall)[0];
+      if (fallback) {
+        db.update(playersT).set({ teamId: null, status: "FREE_AGENT", role: "BENCH" }).where(eq(playersT.id, fallback.id)).run();
+        fa = { ...fallback, teamId: null, status: "FREE_AGENT" } as typeof fa;
+      }
+    }
     expect(fa).toBeTruthy();
     // Put an AI team's best player on the shelf for two months.
     const aiTeam = db.select().from(teamsT).where(eq(teamsT.saveId, s.saveId)).all().find((t) => t.id !== userFull)!;
@@ -829,7 +844,12 @@ describe("inbound trade offers", () => {
     }
     const sv = getSave(s.saveId)!;
     expect(sv.phase).toBe("REGULAR_SEASON");
-    expect(sv.currentDate > `${sv.season}-02-06`).toBe(true);
+    expect(sv.currentDate).toBe(`${sv.season}-02-06`);
+    // The deadline itself is still a legal trading day. Cross it explicitly
+    // before asserting that a normal user trade is blocked.
+    advanceSim(s.saveId, "DAY");
+    const afterDeadline = getSave(s.saveId)!;
+    expect(afterDeadline.currentDate > `${afterDeadline.season}-02-06`).toBe(true);
     const res = executeTrade(s.saveId, [
       { teamId: "SAC", gives: [{ kind: "PLAYER", id: "x" }], receives: [{ kind: "PLAYER", id: "y" }] },
       { teamId: "LAL", gives: [{ kind: "PLAYER", id: "y" }], receives: [{ kind: "PLAYER", id: "x" }] },
@@ -850,7 +870,10 @@ describe("inbound trade offers", () => {
     }
     const sv = getSave(s.saveId)!;
     expect(sv.phase).toBe("REGULAR_SEASON");
-    expect(sv.currentDate > `${sv.season}-02-06`).toBe(true);
+    expect(sv.currentDate).toBe(`${sv.season}-02-06`);
+    advanceSim(s.saveId, "DAY");
+    const afterDeadline = getSave(s.saveId)!;
+    expect(afterDeadline.currentDate > `${afterDeadline.season}-02-06`).toBe(true);
     for (const note of ["AI 交易截止日", "AI 休赛期交易"]) {
       const res = executeTrade(s.saveId, [
         { teamId: "SAC", gives: [{ kind: "PLAYER", id: "x" }], receives: [{ kind: "PLAYER", id: "y" }] },
@@ -859,6 +882,15 @@ describe("inbound trade offers", () => {
       expect(res.executed, `note=${note} must not bypass the window`).toBe(false);
       expect(res.validation?.issues.some((i) => i.code === "WINDOW")).toBe(true);
     }
+  }, 120_000);
+
+  it("monthly advance stops exactly on Feb 6 after running the deadline market", async () => {
+    const s = await createSave({ name: "deadline exact stop", seed: 555008 });
+    for (let i = 0; i < 4; i++) await advanceSim(s.saveId, "MONTH");
+    const sv = getSave(s.saveId)!;
+    expect(sv.phase).toBe("REGULAR_SEASON");
+    expect(sv.currentDate).toBe(`${sv.season}-02-06`);
+    expect((sv.phaseState as Record<string, unknown>)[`deadlineMarket:${sv.season}`]).toBe(true);
   }, 120_000);
 });
 

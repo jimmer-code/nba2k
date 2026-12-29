@@ -1,7 +1,6 @@
 // God Mode: explicitly bypasses rules, writes audit entries, undo restores.
 import { beforeAll, describe, expect, it } from "vitest";
-import { createSave, setGodMode, godOp, getEvents, loadLeagueState, getSave } from "@/server/engine";
-import { executeTrade } from "@/server/engine";
+import { createSave, setGodMode, godOp, godForceTrade, getEvents, loadLeagueState, getPhaseState, getSave } from "@/server/engine";
 
 let saveId: string;
 
@@ -14,6 +13,8 @@ describe("God Mode gating", () => {
   it("is off by default and blocks god ops", async () => {
     const save = getSave(saveId)!;
     expect(save.godMode).toBe(false);
+    expect(getPhaseState(saveId).injuriesDisabled).toBe(true);
+    expect(loadLeagueState(saveId).injuriesDisabled).toBe(true);
     expect(() => godOp(saveId, "setRating", { playerId: "x", field: "overall", value: 90 })).toThrow(/GOD MODE 未开启/);
   });
 
@@ -22,6 +23,20 @@ describe("God Mode gating", () => {
     expect(getSave(saveId)!.godMode).toBe(true);
     const events = getEvents(saveId, 20, "GOD");
     expect(events.some((e) => e.message.includes("已开启"))).toBe(true);
+  });
+
+  it("supports a persistent no-injury switch and restores it through undo", async () => {
+    const before = Boolean(getPhaseState(saveId).injuriesDisabled);
+    const enabled = godOp(saveId, "setNoInjuries", { enabled: true });
+    expect(enabled.injuriesDisabled).toBe(true);
+    expect(getPhaseState(saveId).injuriesDisabled).toBe(true);
+    godOp(saveId, "undo", {});
+    expect(Boolean(getPhaseState(saveId).injuriesDisabled)).toBe(before);
+    const restored = godOp(saveId, "setNoInjuries", { enabled: false });
+    expect(restored.injuriesDisabled).toBe(false);
+    expect(getPhaseState(saveId).injuriesDisabled).toBe(false);
+    godOp(saveId, "undo", {});
+    expect(getPhaseState(saveId).injuriesDisabled).toBe(true);
   });
 });
 
@@ -34,6 +49,15 @@ describe("God operations", () => {
     godOp(saveId, "setRating", { playerId: shortId, field: "overall", value: 97 });
     const after = loadLeagueState(saveId).players.find((x) => x.id === shortId)!;
     expect(after.ratings.overall).toBe(97);
+
+    godOp(saveId, "setRatings", { playerId: shortId, values: { threePoint: 91, playmaking: 88, usageTendency: 0.31, potential: 95 } });
+    const edited = loadLeagueState(saveId).players.find((x) => x.id === shortId)!;
+    expect(edited.ratings.threePoint).toBe(91);
+    expect(edited.ratings.playmaking).toBe(88);
+    expect(edited.ratings.usageTendency).toBe(0.31);
+    expect(edited.ratings.potential).toBe(95);
+    expect(edited.ratings.potentialLow).toBeLessThanOrEqual(95);
+    expect(edited.ratings.potentialHigh).toBeGreaterThanOrEqual(95);
 
     godOp(saveId, "setAge", { playerId: shortId, value: 19 });
     expect(loadLeagueState(saveId).players.find((x) => x.id === shortId)!.age).toBe(19);
@@ -72,9 +96,13 @@ describe("God operations", () => {
       { teamId: teamA, gives: [{ kind: "PLAYER" as const, id: a[a.length - 1].id }], receives: b.slice(0, 5).map((p) => ({ kind: "PLAYER" as const, id: p.id })) },
       { teamId: teamB, gives: b.slice(0, 5).map((p) => ({ kind: "PLAYER" as const, id: p.id })), receives: [{ kind: "PLAYER" as const, id: a[a.length - 1].id }] },
     ];
-    const result = executeTrade(saveId, parties, { godMode: true, force: true });
+    const beforeTeamOfPlayer = loadLeagueState(saveId).players.find((p) => p.id === a[a.length - 1].id)!.teamId;
+    const result = godForceTrade(saveId, parties);
     expect(result.executed).toBe(true);
     const events = getEvents(saveId, 30, "GOD");
     expect(events.some((e) => e.message.includes("跳过交易规则校验"))).toBe(true);
+    expect(loadLeagueState(saveId).players.find((p) => p.id === a[a.length - 1].id)!.teamId).toBe(teamB);
+    godOp(saveId, "undo", {});
+    expect(loadLeagueState(saveId).players.find((p) => p.id === a[a.length - 1].id)!.teamId).toBe(beforeTeamOfPlayer);
   });
 });

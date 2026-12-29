@@ -255,7 +255,10 @@ export async function importData(saveId: string, payload: ImportPayload): Promis
             season: p.meta.season,
             licenseNote: p.meta.licenseNote,
             status: "IMPORTED",
-            ratingVersion: perGame ? RATING_VERSION_V13 : RATING_VERSION,
+            // Preserve the actual calculation path. Players without a
+            // per-game line may use the transparent market estimate, which
+            // must not be presented as a stats-backed rating downstream.
+            ratingVersion: ratings.ratingVersion,
           },
         })
         .run();
@@ -318,27 +321,52 @@ export async function importData(saveId: string, payload: ImportPayload): Promis
       gamesScheduled++;
     }
 
-    // Draft picks: next 7 years × 2 rounds per team (deterministic protections).
-    for (let year = season; year < season + 7; year++) {
-      for (const t of payload.teams) {
-        for (const round of [1, 2]) {
-          tx.insert(picksT)
-            .values({
-              id: `${saveId}:pk-${year}-${round}-${t.abbr}`,
-              saveId,
-              year,
-              round,
-              originalTeamId: `${saveId}:${t.externalId}`,
-              holderTeamId: `${saveId}:${t.externalId}`,
-              status: "OWNED",
-              protection:
-                round === 1 && hashSeed(`prot:${saveId}:${year}:${t.abbr}`) % 10 === 0
-                  ? { type: "LOTTERY_TOP_X", x: 3, yearShift: 1 }
-                  : null,
-              resolved: null,
-            })
-            .run();
-          picksGenerated++;
+    // Prefer the externally maintained pick ledger when present. The legacy
+    // deterministic fallback keeps old/user-provided payloads playable.
+    const importedPicks = payload.draftPicks ?? [];
+    if (importedPicks.length > 0) {
+      const teamIdByAbbr = new Map(payload.teams.map((t) => [t.abbr.toUpperCase(), `${saveId}:${t.externalId}`]));
+      for (const pick of importedPicks) {
+        const originalTeamId = teamIdByAbbr.get(pick.originalTeamAbbr.toUpperCase());
+        const holderTeamId = teamIdByAbbr.get(pick.holderTeamAbbr.toUpperCase());
+        if (!originalTeamId || !holderTeamId) continue;
+        tx.insert(picksT)
+          .values({
+            id: `${saveId}:${pick.externalId}`,
+            saveId,
+            year: pick.year,
+            round: pick.round,
+            originalTeamId,
+            holderTeamId,
+            status: "OWNED",
+            protection: pick.protection,
+            resolved: null,
+          })
+          .run();
+        picksGenerated++;
+      }
+    } else {
+      for (let year = season; year < season + 7; year++) {
+        for (const t of payload.teams) {
+          for (const round of [1, 2]) {
+            tx.insert(picksT)
+              .values({
+                id: `${saveId}:pk-${year}-${round}-${t.abbr}`,
+                saveId,
+                year,
+                round,
+                originalTeamId: `${saveId}:${t.externalId}`,
+                holderTeamId: `${saveId}:${t.externalId}`,
+                status: "OWNED",
+                protection:
+                  round === 1 && hashSeed(`prot:${saveId}:${year}:${t.abbr}`) % 10 === 0
+                    ? { type: "LOTTERY_TOP_X", x: 3, yearShift: 1 }
+                    : null,
+                resolved: null,
+              })
+              .run();
+            picksGenerated++;
+          }
         }
       }
     }
@@ -373,6 +401,22 @@ export async function importData(saveId: string, payload: ImportPayload): Promis
           status: "IMPORTED",
           scope: "CONTRACTS",
           records: payload.players.filter((p) => p.contract).length,
+        })
+        .run();
+    }
+    if (payload.draftPicks?.length && payload.draftPickMeta) {
+      tx.insert(dsT)
+        .values({
+          id: uuid(),
+          saveId,
+          provider: payload.draftPickMeta.provider,
+          sourceUrl: payload.draftPickMeta.sourceUrl,
+          retrievedAt: payload.draftPickMeta.retrievedAt,
+          season: payload.draftPickMeta.season,
+          licenseNote: payload.draftPickMeta.licenseNote,
+          status: "IMPORTED",
+          scope: "DRAFT_PICKS",
+          records: payload.draftPicks.length,
         })
         .run();
     }

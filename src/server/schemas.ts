@@ -52,7 +52,7 @@ export const faOfferSchema = z.object({
 });
 
 export const godSchema = z.object({
-  op: z.enum(["setRating", "setAge", "setSatisfaction", "setContract", "setInjury", "transferPlayer", "grantPick", "skipToPhase", "undo"]),
+  op: z.enum(["setRating", "setRatings", "setAge", "setSatisfaction", "setContract", "setInjury", "transferPlayer", "grantPick", "skipToPhase", "setInjuriesDisabled", "setNoInjuries", "healAllInjuries", "undo"]),
   params: z.record(z.string(), z.unknown()).default({}),
 });
 

@@ -1,0 +1,24 @@
+[Unit]
+Description=NBA2K standalone Telegram GM bot
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/srv/nba2k
+EnvironmentFile=/etc/nba2k/nba2k-telegram.env
+ExecStart=/usr/bin/flock -n /srv/nba2k-data/telegram.lock /usr/bin/node --import /srv/nba2k/node_modules/tsx/dist/loader.mjs /srv/nba2k/scripts/telegram-bot.ts
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/srv/nba2k-data
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

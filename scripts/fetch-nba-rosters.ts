@@ -313,7 +313,10 @@ async function main() {
   }
 
   const payload = { teams, players };
-  const outPath = path.join(process.cwd(), "data", "nba-real-payload.json");
+  const outputArg = process.argv.indexOf("--output");
+  const outputValue = outputArg >= 0 ? process.argv[outputArg + 1] : undefined;
+  if (outputArg >= 0 && !outputValue) throw new Error("--output 需要文件路径");
+  const outPath = path.resolve(outputValue ?? path.join(process.cwd(), "data", "nba-real-payload.json"));
   fs.mkdirSync(path.dirname(outPath), { recursive: true });
   fs.writeFileSync(outPath, JSON.stringify(payload, null, 1));
   console.log(`3) Payload 已写入 ${outPath}（球队 ${teams.length}，球员 ${players.length}）`);

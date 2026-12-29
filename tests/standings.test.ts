@@ -176,7 +176,7 @@ describe("Regular season progression", () => {
       pickRows
         .filter((p) => p.round === r)
         .sort((a, b) => a.originalTeamId.localeCompare(b.originalTeamId))
-        .map((p, i) => ({ pickNumber: i + 1, round: r, holderTeamId: p.holderTeamId.split(":").pop()! }));
+        .map((p, i) => ({ pickNumber: i + 1, round: r, holderTeamId: p.holderTeamId.split(":").pop()!, originalTeamId: p.originalTeamId.split(":").pop()! }));
     const order = [...byRound(1), ...byRound(2)];
     db.update(savesT)
       .set({ season, phase: "DRAFT", phaseState: { draft: { order, lottery: [], worst14: [] } } as never, updatedAt: new Date().toISOString() })

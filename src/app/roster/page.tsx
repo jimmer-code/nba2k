@@ -26,6 +26,7 @@ interface Player {
     overall: number;
     inside: number;
     finishing: number;
+    shooting: number;
     threePoint: number;
     freeThrow: number;
     playmaking: number;
@@ -61,6 +62,28 @@ interface TeamRow {
 
 const MINUTES_TARGET = 240;
 const POS_COLORS: Record<string, string> = { PG: "#38bdf8", SG: "#34d399", SF: "#fbbf24", PF: "#fb923c", C: "#c084fc" };
+
+type GodRatingField = "overall" | "inside" | "finishing" | "threePoint" | "freeThrow" | "playmaking" | "rebounding" | "perimeterD" | "interiorD" | "potential" | "usageTendency";
+
+const GOD_RATING_FIELDS: { field: GodRatingField; label: string; min: number; max: number; percent?: boolean }[] = [
+  { field: "overall", label: "综合", min: 25, max: 99 },
+  { field: "inside", label: "篮下", min: 25, max: 99 },
+  { field: "finishing", label: "终结", min: 25, max: 99 },
+  { field: "threePoint", label: "三分", min: 25, max: 99 },
+  { field: "freeThrow", label: "罚球", min: 25, max: 99 },
+  { field: "playmaking", label: "组织", min: 25, max: 99 },
+  { field: "rebounding", label: "篮板", min: 25, max: 99 },
+  { field: "perimeterD", label: "外防", min: 25, max: 99 },
+  { field: "interiorD", label: "内防", min: 25, max: 99 },
+  { field: "potential", label: "潜力", min: 25, max: 99 },
+  { field: "usageTendency", label: "球权倾向", min: 5, max: 42, percent: true },
+];
+
+function godDisplayRating(player: Player, field: GodRatingField, percent = false) {
+  if (field === "potential") return player.ratings.potential ?? player.ratings.overall;
+  if (percent) return Math.round(player.ratings.usageTendency * 100);
+  return Number(player.ratings[field as keyof typeof player.ratings]);
+}
 
 const isHealthy = (p: Player) => p.status !== "INJURED" && !(p.injury && p.injury.weeksRemaining > 0);
 
@@ -126,7 +149,7 @@ export default function RosterPage() {
   };
 
   const load = useCallback(async () => {
-    if (!saveId || !teamId) return;
+    if (!saveId || !teamId) return undefined;
     const j = await api<{ players: Player[] }>(`/api/saves/${saveId}/roster?teamId=${encodeURIComponent(`${saveId}:${teamId}`)}`);
     setPlayers(j.players);
     setDirty(false);
@@ -142,7 +165,7 @@ export default function RosterPage() {
           Object.assign(mins, r.rotation.minutes ?? {});
           setMinutes(mins);
           setSaved(true);
-          return;
+          return j.players;
         }
       } catch {
         /* fall through to auto */
@@ -150,6 +173,7 @@ export default function RosterPage() {
       setSaved(false);
       applyAuto(j.players);
     }
+    return j.players;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [saveId, teamId]);
 
@@ -265,9 +289,13 @@ export default function RosterPage() {
     try {
       await api(`/api/saves/${saveId}/god`, { method: "POST", body: JSON.stringify({ op, params }) });
       setToast({ msg: "GOD 操作完成（已写入审计日志）", kind: "ok" });
-      await load();
+      const refreshed = await load();
+      const playerId = typeof params.playerId === "string" ? params.playerId : undefined;
+      if (refreshed && playerId) setSelected(refreshed.find((player) => player.id === playerId) ?? null);
+      return true;
     } catch (e) {
       setToast({ msg: (e as Error).message, kind: "err" });
+      return false;
     }
   };
 
@@ -688,10 +716,53 @@ function PlayerDrawer({
   player: Player;
   onClose: () => void;
   isGod: boolean;
-  godEdit: (op: string, params: Record<string, unknown>) => Promise<void>;
+  godEdit: (op: string, params: Record<string, unknown>) => Promise<boolean>;
 }) {
   const statLine = p.seasonStats[0];
   const perG = (v: number, g: number) => (g > 0 ? v / g : 0);
+  const [ratingDraft, setRatingDraft] = useState<Record<GodRatingField, number>>(() =>
+    Object.fromEntries(
+      GOD_RATING_FIELDS.map(({ field, percent }) => [field, godDisplayRating(p, field, percent)]),
+    ) as Record<GodRatingField, number>,
+  );
+  const [savingRatings, setSavingRatings] = useState(false);
+
+  useEffect(() => {
+    setRatingDraft(
+      Object.fromEntries(
+        GOD_RATING_FIELDS.map(({ field, percent }) => [field, godDisplayRating(p, field, percent)]),
+      ) as Record<GodRatingField, number>,
+    );
+  }, [p]);
+
+  const ratingChanged = GOD_RATING_FIELDS.some(({ field, percent }) => {
+    const current = godDisplayRating(p, field, percent);
+    return ratingDraft[field] !== current;
+  });
+
+  const saveRatings = async () => {
+    if (!ratingChanged || savingRatings) return;
+    setSavingRatings(true);
+    const values = Object.fromEntries(
+      GOD_RATING_FIELDS
+        .filter(({ field, percent }) => {
+          const current = godDisplayRating(p, field, percent);
+          return ratingDraft[field] !== current;
+        })
+        .map(({ field, percent }) => [field, percent ? ratingDraft[field] / 100 : ratingDraft[field]]),
+    );
+    const ok = await godEdit("setRatings", { playerId: p.id, values });
+    setSavingRatings(false);
+    if (!ok) return;
+  };
+
+  const promptNumber = (message: string) => {
+    const raw = window.prompt(message);
+    if (raw == null || !raw.trim()) return undefined;
+    const value = Number(raw);
+    return Number.isFinite(value) ? value : undefined;
+  };
+
   return (
     <div className="fixed inset-0 z-40 bg-black/60" onClick={onClose}>
       <div
@@ -793,25 +864,48 @@ function PlayerDrawer({
           </div>
 
           {isGod && (
-            <div className="panel-2 p-2.5 border-[#dc2626]">
-              <div className="text-[12px] font-bold text-[#fca5a5] mb-2">GOD MODE 操作</div>
-              <div className="flex flex-wrap gap-2">
-                <button className="btn btn-god" onClick={() => godEdit("setRating", { playerId: p.id, field: "overall", value: Number(window.prompt("新综合评分 (25-99)") ?? 0) })}>
-                  改评分
-                </button>
-                <button className="btn btn-god" onClick={() => godEdit("setRating", { playerId: p.id, field: "potential", value: Number(window.prompt("新潜力 (25-99)") ?? 0) })}>
-                  改潜力
-                </button>
-                <button className="btn btn-god" onClick={() => godEdit("setAge", { playerId: p.id, value: Number(window.prompt("新年龄") ?? 0) })}>
+            <div className="panel-2 p-2.5 border-[var(--god)]">
+              <div className="text-[12px] font-bold text-[var(--god)] mb-1">GOD MODE 能力值</div>
+              <div className="text-[11px] text-[var(--text-dim)] mb-2">可直接编辑所有比赛能力值，保存后写入一条可撤销的上帝操作。球权倾向按百分比填写。</div>
+              <div className="space-y-1.5">
+                {GOD_RATING_FIELDS.map((spec) => {
+                  const value = ratingDraft[spec.field];
+                  const barValue = spec.percent ? (value / 100) * 100 : value;
+                  return (
+                    <label key={spec.field} className="flex items-center gap-2 text-[12px]">
+                      <span className="w-16 shrink-0 text-[var(--text-dim)]">{spec.label}</span>
+                      <div className="bar flex-1"><div style={{ width: `${Math.max(0, Math.min(100, barValue))}%`, background: "var(--god)" }} /></div>
+                      <input
+                        className="input !py-0.5 !px-1 w-16 text-right tabular-nums"
+                        type="number"
+                        min={spec.min}
+                        max={spec.max}
+                        step={1}
+                        value={Number.isFinite(value) ? value : ""}
+                        onChange={(event) => {
+                          const next = Number(event.target.value);
+                          if (Number.isFinite(next)) setRatingDraft((draft) => ({ ...draft, [spec.field]: next }));
+                        }}
+                      />
+                      {spec.percent && <span className="w-4 text-[var(--text-dim)]">%</span>}
+                    </label>
+                  );
+                })}
+              </div>
+              <button className="btn btn-god mt-2" onClick={saveRatings} disabled={!ratingChanged || savingRatings}>
+                {savingRatings ? "保存中…" : ratingChanged ? "保存能力值" : "能力值已同步"}
+              </button>
+              <div className="flex flex-wrap gap-2 mt-3 pt-2 border-t border-[var(--border)]">
+                <button className="btn btn-god" onClick={() => { const value = promptNumber("新年龄"); if (value !== undefined) void godEdit("setAge", { playerId: p.id, value }); }}>
                   改年龄
                 </button>
-                <button className="btn btn-god" onClick={() => godEdit("setSatisfaction", { playerId: p.id, value: Number(window.prompt("新满意度 (0-100)") ?? 0) })}>
+                <button className="btn btn-god" onClick={() => { const value = promptNumber("新满意度 (0-100)"); if (value !== undefined) void godEdit("setSatisfaction", { playerId: p.id, value }); }}>
                   改满意度
                 </button>
-                <button className="btn btn-god" onClick={() => godEdit("setContract", { playerId: p.id, years: Number(window.prompt("合同年数") ?? 0), salary: Number(window.prompt("年薪 (M)") ?? 0) })}>
+                <button className="btn btn-god" onClick={() => { const years = promptNumber("合同年数"); const salary = promptNumber("年薪 (M)"); if (years !== undefined && salary !== undefined) void godEdit("setContract", { playerId: p.id, years, salary }); }}>
                   改合同
                 </button>
-                <button className="btn btn-god" onClick={() => godEdit("setInjury", { playerId: p.id, weeks: Number(window.prompt("伤停周数（0=清除）") ?? 0) })}>
+                <button className="btn btn-god" onClick={() => { const weeks = promptNumber("伤停周数（0=清除）"); if (weeks !== undefined) void godEdit("setInjury", { playerId: p.id, weeks }); }}>
                   改伤情
                 </button>
               </div>

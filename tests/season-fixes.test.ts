@@ -4,18 +4,21 @@
 import { beforeAll, describe, expect, it } from "vitest";
 import { and, eq } from "drizzle-orm";
 import { getDb } from "@/db";
-import { players as playersT, awards as awardsT, teams as teamsT } from "@/db/schema";
+import { players as playersT, awards as awardsT, teams as teamsT, saves, draftPicks } from "@/db/schema";
 import {
   advanceSim,
   createSave,
   deadCapHit,
   getDraftBoard,
+  getDraftClassInfo,
+  getEvents,
   getSave,
   makeDraftPick,
   startNewSeason,
+  setDraftClassTier,
   waivePlayer,
 } from "@/server/engine";
-import { generateDraftClass } from "@/domain/draft";
+import { generateDraftClass, resolveDraftClassProfile } from "@/domain/draft";
 import { CBA, capSnapshot, seasonMoney } from "@/domain/salary";
 
 let saveId: string;
@@ -44,6 +47,87 @@ describe("generated draft class (domain)", () => {
       expect(p.age).toBeGreaterThanOrEqual(19);
       expect(p.age).toBeLessThanOrEqual(22);
     }
+  });
+
+  it("supports realistic class tiers and late hidden upside", () => {
+    const strong = generateDraftClass(42424, 2028, 60, { tier: "STRONG" });
+    const weak = generateDraftClass(42424, 2028, 60, { tier: "WEAK" });
+    expect(strong.reduce((sum, p) => sum + p.ratings.overall, 0)).toBeGreaterThan(weak.reduce((sum, p) => sum + p.ratings.overall, 0));
+    expect(strong.every((p) => p.development.profile.ceiling >= p.ratings.overall)).toBe(true);
+    expect(resolveDraftClassProfile(42424, 2028, "AUTO")).toEqual(resolveDraftClassProfile(42424, 2028, "AUTO"));
+  });
+});
+
+describe("draft class direction", () => {
+  it("allows a future class to be set before it is generated", async () => {
+    const s = await createSave({ name: "draft direction", seed: 42425 });
+    const year = getSave(s.saveId)!.season + 1;
+    const info = setDraftClassTier(s.saveId, "大年", year);
+    expect(info.override).toBe("STRONG");
+    expect(info.label).toBe("大年");
+    expect(getDraftClassInfo(s.saveId, year).tier).toBe("STRONG");
+  });
+
+  it.each([
+    ["REGULAR_SEASON", 2028, 2028],
+    ["PLAYOFFS", 2028, 2028],
+    ["DRAFT", 2029, 2028],
+    ["FREE_AGENCY", 2029, 2029],
+    ["OFFSEASON", 2029, 2029],
+  ] as const)("uses the calendar draft year in %s", async (phase, season, draftYear) => {
+    const s = await createSave({ name: "calendar draft year", seed: 42426 });
+    getDb().update(saves).set({ phase, season }).where(eq(saves.id, s.saveId)).run();
+    expect(getDraftClassInfo(s.saveId).draftYear).toBe(draftYear);
+    expect(setDraftClassTier(s.saveId, "大年").draftYear).toBe(draftYear);
+    expect(getDraftClassInfo(s.saveId, draftYear).override).toBe("STRONG");
+    expect(() => setDraftClassTier(s.saveId, "小年", draftYear - 1)).toThrow("不能修改已经结束");
+  });
+
+  it("applies each configured class to its actual draft and retains future settings across seasons", async () => {
+    const seed = 42427;
+    const s = await createSave({ name: "draft year rollover", seed });
+    setDraftClassTier(s.saveId, "普通年", 2027);
+    setDraftClassTier(s.saveId, "大年", 2028);
+
+    advanceSim(s.saveId, "SEASON");
+    expect(getSave(s.saveId)!.currentDate).toBe("2027-06-25");
+    expect(getDraftClassInfo(s.saveId)).toMatchObject({ draftYear: 2027, override: "NORMAL" });
+    expect(getDraftBoard(s.saveId).map((p) => ({ name: p.name, ratings: p.ratings })))
+      .toEqual(generateDraftClass(seed, 2028, 60, { tier: "NORMAL" }).map((p) => ({ name: p.name, ratings: p.ratings })));
+
+    makeDraftPick(s.saveId, { simulateAll: true });
+    startNewSeason(s.saveId);
+    expect(getDraftClassInfo(s.saveId)).toMatchObject({ draftYear: 2028, override: "STRONG" });
+    advanceSim(s.saveId, "SEASON");
+
+    expect(getSave(s.saveId)!.currentDate).toBe("2028-06-25");
+    expect(getDraftClassInfo(s.saveId)).toMatchObject({ draftYear: 2028, override: "STRONG" });
+    expect(getDraftBoard(s.saveId).map((p) => ({ name: p.name, ratings: p.ratings })))
+      .toEqual(generateDraftClass(seed, 2029, 60, { tier: "STRONG" }).map((p) => ({ name: p.name, ratings: p.ratings })));
+    expect(getEvents(s.saveId, 10).some((e) => e.message.includes("乐透抽签完成（2028 届）"))).toBe(true);
+  }, 300_000);
+
+  it("regenerates only the unstarted current class and locks it after a pick", async () => {
+    const s = await createSave({ name: "legacy draft class", seed: 42428 });
+    getDb().update(saves).set({ season: 2029, phase: "DRAFT", currentDate: "2028-06-25" })
+      .where(eq(saves.id, s.saveId)).run();
+    const before = getDraftBoard(s.saveId);
+    const originalPlayers = getDb().select().from(playersT).where(and(eq(playersT.saveId, s.saveId), eq(playersT.status, "ACTIVE"))).all();
+    expect(setDraftClassTier(s.saveId, "大年", 2028)).toMatchObject({ draftYear: 2028, override: "STRONG" });
+    const after = getDraftBoard(s.saveId);
+    expect(after).toHaveLength(60);
+    expect(after.map((p) => p.id)).toEqual(before.map((p) => p.id));
+    expect(after.map((p) => ({ name: p.name, ratings: p.ratings })))
+      .toEqual(generateDraftClass(42428, 2029, 60, { tier: "STRONG" }).map((p) => ({ name: p.name, ratings: p.ratings })));
+    expect(getDraftClassInfo(s.saveId, 2029).override).toBe("AUTO");
+    expect(getDb().select().from(playersT).where(and(eq(playersT.saveId, s.saveId), eq(playersT.status, "ACTIVE"))).all())
+      .toEqual(originalPlayers);
+
+    const pick = getDb().select().from(draftPicks).where(and(eq(draftPicks.saveId, s.saveId), eq(draftPicks.year, 2028))).get()!;
+    getDb().update(draftPicks).set({ status: "EXERCISED" }).where(eq(draftPicks.id, pick.id)).run();
+    expect(() => setDraftClassTier(s.saveId, "小年", 2028)).toThrow("不能再修改档位");
+    expect(getDraftBoard(s.saveId)).toEqual(after);
+    expect(getDraftClassInfo(s.saveId).override).toBe("STRONG");
   });
 });
 

@@ -1,0 +1,92 @@
+{
+  "generatedAt": "2026-10-23T14:00:27.752Z",
+  "currentPath": "/Users/jimmymacmini/workspace/nba2k/src/data/real/nba-real-2026-27.json",
+  "candidatePath": "/Users/jimmymacmini/workspace/nba2k/src/data/real/nba-real-2026-27.json",
+  "strict": true,
+  "gate": {
+    "valid": true,
+    "issues": [],
+    "checks": [
+      {
+        "name": "provenance",
+        "ok": true,
+        "detail": "来源元数据完整"
+      },
+      {
+        "name": "team-count",
+        "ok": true,
+        "detail": "球队 30/30"
+      },
+      {
+        "name": "roster-size",
+        "ok": true,
+        "detail": "球员 539（至少 300）"
+      },
+      {
+        "name": "per-game-coverage",
+        "ok": true,
+        "detail": "含真实场均 412（至少 250）"
+      },
+      {
+        "name": "unique-team-ids",
+        "ok": true,
+        "detail": "无重复"
+      },
+      {
+        "name": "unique-player-ids",
+        "ok": true,
+        "detail": "无重复"
+      },
+      {
+        "name": "per-game-sanity",
+        "ok": true,
+        "detail": "场均范围正常"
+      },
+      {
+        "name": "no-team-removal",
+        "ok": true,
+        "detail": "没有移除球队"
+      }
+    ]
+  },
+  "summary": {
+    "teams": {
+      "added": 0,
+      "removed": 0,
+      "changed": 0
+    },
+    "players": {
+      "added": 0,
+      "removed": 0,
+      "changed": 0,
+      "perGameChanged": 0,
+      "contractChanged": 0
+    }
+  },
+  "diff": {
+    "current": {
+      "provider": "WIKIPEDIA",
+      "season": 2027,
+      "players": 539,
+      "teams": 30
+    },
+    "candidate": {
+      "provider": "WIKIPEDIA",
+      "season": 2027,
+      "players": 539,
+      "teams": 30
+    },
+    "teams": {
+      "added": [],
+      "removed": [],
+      "changed": []
+    },
+    "players": {
+      "added": [],
+      "removed": [],
+      "changed": [],
+      "perGameChanged": [],
+      "contractChanged": []
+    }
+  }
+}

@@ -438,8 +438,8 @@ export default function TradePage() {
             })}
           </div>
         )}
-        <div className="text-[11px] text-[var(--text-dim)] mt-2">
-          报价由规则引擎生成：薪资配平、人数上限、Stepien 规则与对方 GM 意愿在展示前已全部通过；「采用」后自动填入交易面板并触发校验，确认无误即可执行。
+        <div className="text-[12px] text-[var(--text-dim)] mt-2">
+          报价已通过薪资、人数和对方 GM 意愿检查；「采用」后填入交易面板，校验后即可执行。
         </div>
       </Section>
 

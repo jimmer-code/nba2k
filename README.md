@@ -1,86 +1,73 @@
-# NBA2K
+# NBA2K Telegram GM
 
-一个给 AI Agent 玩的 NBA 总经理模拟器。Agent 通过 MCP 读取真实存档、分析球队、提出交易、管理阵容、选秀、签约，并和你一起推进多个赛季。
+这是一个单人 NBA 总经理模拟器。生产入口只有一个独立的 TypeScript Telegram 进程：它直接调用 `src/core`，不经过 Python、AstrBot、MCP 或第二个渠道。
 
-An NBA general manager simulator designed for AI Agents. An agent uses MCP to inspect a real save, make trades, manage the roster, draft players, sign free agents, and play multiple seasons with you.
+## Telegram 玩法
 
-## Agent 模式 / Agent mode
+配置好 bot token 和唯一 owner 后启动：
 
-这是本项目的主要玩法。你不需要自己编辑 MCP 配置，直接把下面这段话发给你正在使用的 AI：
-
-This is the main way to play. You do not need to edit MCP configuration yourself. Send this prompt to your AI:
-
-```text
-请帮我配置并运行这个 NBA2K 项目。
-仓库地址：https://github.com/jimmer-code/nba2k
-1. 如果本地还没有这个项目，请先 clone 到合适的目录，然后进入项目根目录。
-2. 在项目根目录安装依赖（npm install）。
-3. 把 scripts/mcp-gm-server.ts 注册为名为 nba-gm 的 MCP server，使用 npx tsx 启动，并把工作目录设为这个项目根目录。
-4. 如果已有同名配置，请更新它，不要重复创建。
-5. 重新加载 MCP 后，调用 gm_saves 或 gm_teams 验证连接。
-6. 配置完成后告诉我验证结果，不要修改游戏规则或手写数据库。
-
-配置好以后，开一个湖人存档。先观察阵容、薪资和选秀权，再给我三套交易方向；重大交易和签约等我确认后再执行。
+```sh
+npm install
+npm run telegram:doctor
+npm run telegram:check
+npm run telegram:smoke
+npm run telegram:start
 ```
 
-完成配置后，AI 就能通过 MCP 直接和你一起玩真实存档：读取球队、分析资产、提出交易、管理阵容、选秀、签约，并推进多个赛季。
+在 Telegram 私聊中发送 `/nba`。第一次选择球队，之后主要用自然语言：
 
-Once configured, your AI can play the real save with you through MCP: inspect teams, analyze assets, propose trades, manage the roster, draft players, sign free agents, and advance multiple seasons.
+- “看阵容”“看薪资”“看选秀权”“看事件”“分析球队短板”
+- “继续”“推进一个月”“到交易截止日”“打一轮季后赛”
+- “预演把 A 换成 B”“如果送出 X 能换到什么”
+- “预演 3 年 25M 签下 X”“直接签下 X，3 年 25M”
+- “选这个新秀”“开始新赛季”
+- “开启上帝模式”“关闭上帝模式”“把某球员的三分调到 95”“无伤病”“恢复伤病”“清除伤病”“撤销上帝操作”
 
-常用工具 / Common tools:
+菜单只提供状态、阵容、推进、薪资、选秀权、事件、自由市场、新秀和上帝模式快捷入口。文字是主入口，每条消息只识别一个意图并最多执行一个写动作。
 
-- `gm_new`：新建存档 / start a save
-- `gm_saves`、`gm_use`：查看和切换存档 / list and switch saves
-- `gm_observe`：查看当前局面和允许动作 / inspect the current state
-- `gm_act`：执行一个游戏动作 / execute one game action
-- `gm_auto`：推进到下一个决策点 / advance to the next decision point
-- `gm_teams`、`gm_roster`、`gm_find`、`gm_picks`：侦察联盟和资产 / scout the league and assets
-- `gm_status`、`gm_events`：查看战绩和事件 / inspect results and events
+交易和签约可以先预演。明确说执行、成交或签下后，程序直接调用引擎；没有通用提案卡、版本绑定按钮、待核对流程或多轮模型工具链。单人进程串行处理消息，游戏规则由引擎直接裁决。
 
-Agent 的完整规则、动作格式和常见陷阱见 [`docs/agent-playbook.md`](docs/agent-playbook.md)。所有规则由服务器强制执行，Agent 不能绕过薪资帽、交易截止日或阶段权限。
+上帝模式默认关闭。只有用户明确开启后，才允许调整球员能力值、无伤病、清除伤病、撤销和强制交易；开关状态保存在存档里，随时可以用自然语言切换。
 
-See [`docs/agent-playbook.md`](docs/agent-playbook.md) for the full action reference and pitfalls. The server enforces the rules, including the salary cap, trade deadline, and phase permissions.
+## 运行配置
 
-## 网页界面 / Web UI
+数据默认放在 `data/nba2k/`。生产环境建议设置：
 
-网页是可选的辅助界面，不是主要玩法。需要查看或手动操作时运行：
-
-The web UI is optional. Run it only when you want a visual dashboard or manual controls:
-
-```bash
-npm run dev
+```sh
+NBA2K_ROOT=/srv/nba2k
+NBA2K_DATA=/srv/nba2k-data
+NBA2K_DB_PATH=/srv/nba2k-data/game.db
+NBA2K_MIGRATIONS_PATH=/srv/nba2k/drizzle
+NBA2K_TELEGRAM_TOKEN_FILE=/srv/nba2k-data/secrets/telegram-token.json
+NBA2K_OWNER_FILE=/srv/nba2k-data/secrets/telegram-owner.json
+NBA2K_MODEL_KEY_FILE=/srv/nba2k-data/secrets/magpie.json
+NBA2K_MODEL_BASE_URL=http://127.0.0.1:3425/v1
+NBA2K_MODEL_NAME=workbuddy-ai/deepseek-v4.1-flash
 ```
 
-然后打开 <http://localhost:3000>。
+token 文件写成 `{"bot_token":"..."}`，owner 文件写成 `{"user_id":"..."}`，两者权限设为 0600。模型只负责把自然语言转成一个命令或给出建议，不直接访问数据库，也不拥有工具调用循环。
 
-Then open <http://localhost:3000>.
+systemd 模板和安装步骤见 [`deploy/systemd/README.md`](deploy/systemd/README.md)。
 
-## 数据与存档 / Data and saves
+## 引擎和数据
 
-首次启动或第一次调用 `gm_new` 时，会自动创建本地 SQLite 数据库和默认真实 NBA 数据。存档保存在 `data/nba2k-gm.db`，不需要 API Key。
+`src/server/engine.ts` 是规则真相，`src/core/index.ts` 是非网页入口的稳定边界。SQLite 保存真实球队、球员、合同、选秀权、比赛、事件和上帝模式快照。真实 NBA 快照位于 `src/data/real/`，生产数据更新在 Telegram 进程外完成。
 
-The first launch or first `gm_new` call creates a local SQLite database with the bundled NBA data. Saves live in `data/nba2k-gm.db`; no API key is required.
+网页页面仍保留作本地调试和历史对照，不属于 Telegram 生产依赖。
 
-## 常用命令 / Commands
+## 检查
 
-```bash
-npm run dev       # 网页开发服务器 / web development server
-npm run build     # 生产构建 / production build
-npm run lint      # 代码检查 / lint
-npm run typecheck # 类型检查 / type check
-npm test          # 运行测试 / run tests
+```sh
+npm run typecheck
+npm run telegram:check
+npm run telegram:doctor
+npm run telegram:smoke
+npx vitest run tests/telegram-intent.test.ts
+npm test
 ```
 
-## 技术栈 / Stack
+`telegram:smoke` 使用临时 SQLite 数据库，不会操作现有存档。生产发布前停止 bot，备份 `game.db`、WAL 文件和 `telegram-state.json`，再启动新进程。
 
-Next.js · React · TypeScript · Drizzle ORM · SQLite · Vitest · MCP
+## 技术栈
 
-本项目是本地单机模拟器。多人联机、账号系统和在线存档暂未包含。
-
-This is a local single-player simulator. Multiplayer, accounts, and cloud saves are not included.
-
-## License
-
-暂无正式开源许可证。除非作者另行授权，请不要将本项目用于商业发布。
-
-No open-source license has been added yet. Do not use this project for commercial distribution without permission from the author.
+TypeScript, Node.js, SQLite, Drizzle ORM, Vitest, Telegram Bot API
