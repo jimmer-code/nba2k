@@ -8,10 +8,11 @@ import { askingSalaryFor, extensionTerms } from "../domain/freeagency";
 import { assignStarters, placeIntoSlots } from "../domain/positions";
 import { CBA } from "../domain/salary";
 import type { LeagueState } from "../domain/sim/season";
-import type { PlayerRatings, ScoutingReport } from "../domain/types";
+import type { PlayerRatings, ScoutingReport, SeasonStatLine } from "../domain/types";
 import type { AdvanceScope, TeamPlan, TelegramIntent } from "./intent";
 import { advise, planName } from "./assistant";
-import { home, playerPage, readPage, signPage, detail, read, type Screen, type Button } from "./screens";
+import { dynastyCard, home, playerPage, readPage, signPage, detail, read, type Screen, type Button } from "./screens";
+import { matchReport } from "./matches";
 import { money, norm, resolvePlayer, shortId, TEAM_NAMES } from "./players";
 import { market, tradeDesk } from "./trade-desk";
 
@@ -36,6 +37,7 @@ export interface TelegramPlayer {
   noTrade?: boolean;
   extension?: ReturnType<typeof extensionTerms>;
   scouting?: ScoutingReport;
+  stats?: SeasonStatLine;
 }
 
 export type TelegramPick = ReturnType<GameService["getTeamAssets"]>["picks"][number] & { holderTeamId: string };
@@ -79,6 +81,7 @@ export interface TelegramGameOptions {
 
 interface ChatState {
   saveId?: string;
+  lastGameId?: string;
   lastUpdateId?: number;
   plans?: Record<string, TeamPlan>;
 }
@@ -88,6 +91,8 @@ function playerView(row: PlayerRow, season: number, teamId: string): TelegramPla
   const salary = free ? askingSalaryFor(row.contract, row.yearsPro, row.ratings.overall, row.age, season) : row.contract.years[0]?.salary ?? 0;
   return {
     id: shortId(row.id), name: row.name, position: row.position, secondPosition: row.secondPosition,
+    stats: row.seasonStats.find((line) => line.season === season && line.g > 0 && line.teamAbbr !== "N/A")
+      ?? row.careerStats.find((line) => line.season === season - 1 && line.g > 0),
     overall: row.ratings.overall, potential: row.ratings.potential, ratings: row.ratings, age: row.age,
     salary, yearsLeft: row.contract.years.length, teamId: row.teamId ? shortId(row.teamId) : null,
     status: row.status, injured: (row.injury?.weeksRemaining ?? 0) > 0 || row.status === "INJURED",
@@ -179,7 +184,7 @@ export class TelegramGame {
     try {
       this.service.startGmCareer(saveId);
       const snapshot = this.snapshot(saveId);
-      this.updateState({ saveId });
+      this.updateState({ saveId, lastGameId: undefined });
       return snapshot;
     } catch (error) {
       this.service.deleteSave(saveId);
@@ -263,6 +268,13 @@ export class TelegramGame {
     const service = this.service;
     const refresh = (message: string) => home(this.snapshot(saveId), message);
     switch (intent.kind) {
+      case "recap": {
+        const chat = this.readState();
+        const report = matchReport(s, chat.saveId === saveId ? chat.lastGameId : undefined);
+        if (!report) return detail("还没有完场比赛。回到总控打完第一场，就能查看双方数据。", []);
+        if (intent.box) return detail(report.box, [[["返回战报", { kind: "recap" }]]]);
+        return detail(report.recap, [[["全场数据", { kind: "recap", box: true }]]], report.card, report.title);
+      }
       case "read":
         if (intent.query === "market") return market(service, s, intent.page);
         if (intent.query === "report") return this.play(advise(s), s);
@@ -278,7 +290,14 @@ export class TelegramGame {
       case "plan": {
         this.updateState({ plans: { ...this.readState().plans, [saveId]: intent.goal } });
         const updated = { ...s, plan: intent.goal };
-        return this.play(advise(updated), updated);
+        const advice = advise(updated);
+        if (intent.goal === "REBUILD") {
+          const youth = s.roster.filter((p) => p.age <= 24 && !p.injured).slice(0, 2);
+          const develop = youth.length ? `优先给 ${youth.map((p) => p.name).join("、")} 稳定的出场时间。` : "先争取年轻球员和未来选秀权。";
+          advice.answer = `已记下年轻化重建。${develop}老板仍会按原定赛季目标考核。\n\n${advice.answer}`;
+          advice.actions?.unshift(read("安排年轻人轮换", "tactics"));
+        }
+        return this.play(advice, updated);
       }
       case "player":
         return playerPage(s, intent);
@@ -304,7 +323,26 @@ export class TelegramGame {
         for (const note of result.notes) {
           if (note.startsWith("交易截止日")) lines.push(note.replace("AI 交易", "交易"));
         }
-        return home(next, lines.join("\n"));
+        const view = home(next, lines.join("\n"));
+        const playoff = s.phase === "PLAYOFFS";
+        const leagueGame = playoff ? result.results.at(-1)?.gameId : undefined;
+        const gameId = result.champion ? leagueGame : last?.gameId ?? leagueGame;
+        if (gameId) {
+          this.updateState({ lastGameId: gameId });
+          const report = playoff && matchReport(next, gameId);
+          if (report) {
+            view.rows.unshift([["全场数据", { kind: "recap", box: true }], read("球队战报", "status")]);
+            view.card = report.card;
+          }
+          if (result.champion) {
+            const awards = dynastyCard(next);
+            if (awards) {
+              if (report) view.highlight = report.card;
+              view.card = awards;
+            }
+          }
+        }
+        return view;
       }
       case "find":
       case "negotiation":

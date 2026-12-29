@@ -29,6 +29,7 @@ export type AdvanceScope = "AUTO" | "NEXT_GAME" | "DAY" | "WEEK" | "MONTH" | "DE
 
 export type TelegramIntent =
   | { kind: "read"; query: ReadQuery; page?: number }
+  | { kind: "recap"; box?: boolean }
   | { kind: "player"; player: string; source?: "roster" | "free_agents" | "prospects"; page?: number }
   | { kind: "plan"; goal: TeamPlan }
   | { kind: "choose"; decision: string; choice: string }
@@ -108,6 +109,8 @@ const READ_ALIASES: Record<string, ReadQuery> = {
   头条: "events",
   联盟新闻: "events",
   王朝: "history",
+  王朝荣誉: "history",
+  history: "history",
   荣誉: "history",
   王朝编年史: "history",
   荣誉殿堂: "history",
@@ -225,10 +228,13 @@ export function deterministicIntent(input: string): TelegramIntent | null {
   const text = input.trim().replace(/[。!！]+$/, "");
   if (!text) return { kind: "unknown", reason: "请告诉我你想查看什么或做什么。" };
 
-  const readKey = Object.keys(READ_ALIASES).find((key) =>
-    text === key || text === `看${key}` || text === `查看${key}` || text === `看看${key}` || text === `显示${key}`,
-  );
+  const readText = text.replace(/[？?]+$/, "").replace(/^(?:查看|看看?|显示)\s*/, "");
+  const readKey = Object.keys(READ_ALIASES).find((key) => readText === key);
   if (readKey) return { kind: "read", query: READ_ALIASES[readKey] };
+  if (/^(?:帮我|给我)?(?:查看|看看?|回顾|查下)?(?:刚才那场|刚刚那场|上一?场|最近一场|刚打完的比赛)(?:比赛)?(?:的)?(?:数据|战报|比分|统计|表现|回放)?[呢吗？?]*$/.test(text)) {
+    return { kind: "recap" };
+  }
+  if (/^(?:看|查看|看看)?全场数据$/.test(text)) return { kind: "recap", box: true };
 
   if (/^(?:开始|进入|开启)新赛季$/.test(text)) return { kind: "engine_action", action: "start_new_season", params: {} };
   if (/^(?:继续选秀|到我的签位|推进选秀)$/.test(text)) return { kind: "draft", action: "advance" };
@@ -236,8 +242,8 @@ export function deterministicIntent(input: string): TelegramIntent | null {
   if (draft) return { kind: "draft", action: "pick", player: draft[1] };
   const player = text.match(/^(?:球员卡|查看球员|看球员|球探报告|查看|看看|看)\s*(.+?)(?:的球员卡|的能力|的报告)?$/);
   if (player && !/换|送出|交易|建议|补强|分析|阵容|薪资|短板|续约/.test(text)) return { kind: "player", player: player[1] };
-  const plan = text.match(/^(?:建队方向[为是]?|我想|我们要|我要|改为|目标)\s*(争冠|重建|年轻化|季后赛|冲击季后赛)$/);
-  if (plan) return { kind: "plan", goal: /重建|年轻/.test(plan[1]) ? "REBUILD" : plan[1] === "争冠" ? "CONTENDER" : "PLAYOFF" };
+  const plan = text.match(/^(?:建队方向[为是]?|我想|我们要|我要|改为|目标)\s*(争冠|摆烂|重建|年轻化|季后赛|冲击季后赛)$/);
+  if (plan) return { kind: "plan", goal: /重建|年轻|摆烂/.test(plan[1]) ? "REBUILD" : plan[1] === "争冠" ? "CONTENDER" : "PLAYOFF" };
   const market = marketIntent(text);
   if (market) return market;
   if (/[？?]|别|不要|能否|怎么|是否|如果|建议|可以吗|要不要/.test(text)) return null;

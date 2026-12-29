@@ -1,10 +1,13 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { CBA } from "@/domain/salary";
 import { TelegramBot } from "@/telegram/bot";
 import { TelegramGame } from "@/telegram/game";
+import type { BroadcastCard } from "@/telegram/cards";
+import { renderCard } from "@/telegram/cards";
+import type { Button, Screen } from "@/telegram/screens";
 
 interface Key {
   text: string;
@@ -14,6 +17,23 @@ interface Key {
 const chat = { type: "private", id: 42 };
 const from = { id: 42 };
 const success = (result: unknown) => Response.json({ ok: true, result });
+const packets: { method: string; text: string; keys: Key[] }[] = [];
+
+// Assert outside the transport callback. A failed upload may be caught by the
+// real bot and retried as text, which would otherwise hide a boundary failure.
+afterEach(() => {
+  for (const packet of packets.splice(0)) {
+    const photo = packet.method === "sendPhoto" || packet.method === "editMessageMedia";
+    expect(packet.text.length).toBeLessThanOrEqual(photo ? 1024 : 4096);
+    expect(packet.text).toBe(Buffer.from(packet.text).toString("utf8"));
+    const ids = packet.keys.map((key) => key.callback_data);
+    expect(new Set(ids).size).toBe(ids.length);
+    for (const id of ids) {
+      expect(Buffer.byteLength(id, "utf8")).toBeGreaterThan(0);
+      expect(Buffer.byteLength(id, "utf8")).toBeLessThanOrEqual(64);
+    }
+  }
+});
 
 /** Exercise the production update and multipart paths. Only the network boundary is simulated. */
 class PrivateChat {
@@ -25,6 +45,7 @@ class PrivateChat {
   text = "";
   keys: Key[] = [];
   png?: Buffer;
+  card?: BroadcastCard;
   readonly methods: string[] = [];
   readonly trace: string[] = [];
   fail = new Set<string>();
@@ -36,7 +57,11 @@ class PrivateChat {
       modelKeyFile: this.game.statePath + ".missing",
     }, {
       game: this.game,
-      render: brokenRenderer ? () => { throw new Error("renderer unavailable"); } : undefined,
+      render: (card) => {
+        this.card = card;
+        if (brokenRenderer) throw new Error("renderer unavailable");
+        return renderCard(card);
+      },
       fetchImpl: async (url, init) => {
         const method = String(url).split("/").at(-1)!;
         this.methods.push(method);
@@ -52,16 +77,14 @@ class PrivateChat {
           this.png = Buffer.from(await file.arrayBuffer());
           this.text = media?.caption ?? String(body.get("caption"));
           this.keys = JSON.parse(String(body.get("reply_markup"))).inline_keyboard.flat();
-          expect(this.text.length).toBeLessThanOrEqual(1024);
           id = Number(body.get("message_id"));
         } else {
           const payload = JSON.parse(String(body));
           this.text = payload.text;
           this.keys = payload.reply_markup?.inline_keyboard.flat() ?? [];
-          expect(this.text.length).toBeLessThanOrEqual(4096);
           id = payload.message_id;
         }
-        for (const key of this.keys) expect(Buffer.byteLength(key.callback_data)).toBeLessThanOrEqual(64);
+        packets.push({ method, text: this.text, keys: this.keys });
         if (method.startsWith("edit")) expect(id).toEqual(this.messageId);
         this.messageId = id || this.messageId + 1;
         return success({ message_id: this.messageId, chat });
@@ -100,6 +123,69 @@ class PrivateChat {
   }
 }
 
+it("uses bounded opaque callbacks with long UTF-8 IDs, pagers and concurrent negotiation actions", async () => {
+  const bot = new PrivateChat();
+  const saveId = "雷霆🏀-".repeat(120);
+  vi.spyOn(bot.game, "currentSaveId").mockReturnValue(saveId);
+  const play = vi.spyOn(bot.game, "play");
+  for (const length of [1, 63, 64, 65, 512, 2048]) {
+    const id = saveId + "x".repeat(length);
+    const name = "阿德托昆博 Antetokounmpo 🏀".repeat(length);
+    const rows: Button[][] = [
+      [[name, { kind: "player", player: id, page: length }]],
+      [["上一页", { kind: "read", query: "roster", page: length - 1 }], ["下一页", { kind: "read", query: "market", page: length + 1 }]],
+    ];
+    for (let i = 0; i < 24; i++) {
+      const bid = id + i;
+      rows.push([
+        [`报价 ${i}`, { kind: "negotiation", id: bid, action: "view" }],
+        ["还价", { kind: "counter", id: bid, deal: { partner: "SAS", give: [{ kind: "PLAYER", id }], receive: [{ kind: "PICK", id: bid }] } }],
+      ]);
+    }
+    play.mockReturnValue({ text: "谈判桌", rows });
+    await bot.send("/status");
+    const ids = bot.keys.map((key) => key.callback_data);
+    expect(ids).toHaveLength(51);
+    expect(ids.every((key) => /^[\w-]{12}\.[0-9a-z]+$/.test(key))).toBe(true);
+    await bot.click(bot.keys.at(-1)!);
+    expect(play).toHaveBeenLastCalledWith(rows.at(-1)![1][1]);
+    expect(bot.keys.every((key) => !ids.includes(key.callback_data))).toBe(true);
+  }
+});
+
+it("splits long media captions on both upload paths and keeps actions on the final page", async () => {
+  const bot = new PrivateChat();
+  await bot.send("/new OKC");
+  const panel = bot.game.play({ kind: "read", query: "status" });
+  const play = vi.spyOn(bot.game, "play");
+  const contents = [
+    "中".repeat(1023), "中".repeat(1024), "中".repeat(1025),
+    "🏀".repeat(512), "赛".repeat(1023) + "🏀" + "队".repeat(4094) + "🚀收官",
+    "🏀中文abc".repeat(1650), "交易完成。".repeat(512),
+    "回合".repeat(460) + "\n" + "加时".repeat(3100),
+  ];
+  for (const edit of [false, true]) {
+    for (const content of contents) {
+      const screen: Screen = { ...panel, text: content, caption: edit ? content : undefined };
+      play.mockReturnValue(panel);
+      if (edit) await bot.send("/status");
+      play.mockReturnValueOnce(screen);
+      const start = packets.length;
+      if (edit) await bot.click(/^阵容$/);
+      else await bot.send("/status");
+      const sent = packets.slice(start);
+      expect(sent[0].method).toBe(edit ? "editMessageMedia" : "sendPhoto");
+      expect(sent.length > 1).toBe(content.length > 1024);
+      expect(sent.map((p) => p.text).join("")).toBe(content.replaceAll("\n", ""));
+      expect(sent.slice(1).every((p) => p.method === "sendMessage")).toBe(true);
+      expect(sent.slice(0, -1).every((p) => !p.keys.length)).toBe(true);
+      expect(sent.at(-1)!.keys.length).toBeGreaterThan(0);
+      await bot.click(/^阵容$/);
+      expect(play).toHaveBeenLastCalledWith({ kind: "read", query: "roster", page: 0 });
+    }
+  }
+});
+
 it("plays a complete GM career through private messages and real Telegram button payloads", async () => {
   const bot = new PrivateChat();
   const snapshot = () => bot.game.snapshot();
@@ -124,7 +210,8 @@ it("plays a complete GM career through private messages and real Telegram button
   expect(snapshot().gm.trust).not.toBe(trust);
   await bot.click(/^阵容$/);
   await bot.click(/Gilgeous-Alexander/);
-  bot.capture("player");
+  expect(bot.card).toMatchObject({ kind: "player", stage: "巅峰期", production: { label: "本赛季 · 1 场" } });
+  expect(bot.text).toMatch(/场均 .*篮板 .*助攻 .*投篮 .*三分/);
   await bot.click(/返回名单/);
   await bot.click(/下一页/);
   await bot.click(/上一页/);
@@ -134,6 +221,7 @@ it("plays a complete GM career through private messages and real Telegram button
   expect(bot.text).toContain("竞价");
   await bot.click(/^再要 .*首轮/);
   expect(bot.text).toContain("拒绝了反报价");
+  expect(bot.card).toMatchObject({ kind: "trade", left: { assets: [{ name: "Alex Caruso", detail: expect.stringMatching(/OVR · \d+ 岁 · 18.1M/) }] } });
   bot.capture("trade");
   await bot.click(/退回首报/);
   expect(bot.text).toContain("已同意反报价");
@@ -160,6 +248,12 @@ it("plays a complete GM career through private messages and real Telegram button
       if (s.date === `${s.season}-02-06`) {
         expect(bot.text).toContain("交易截止日");
         bot.capture("team");
+        await bot.send("看亚历山大");
+        const stats = s.roster.find((p) => p.name.includes("Gilgeous-Alexander"))!.stats!;
+        expect(stats.g).toBeGreaterThan(30);
+        expect(bot.text).toContain(`场均 ${(stats.pts / stats.g).toFixed(1)} 分`);
+        bot.capture("player");
+        await bot.click(/^返回总控$/);
         await bot.click(/截止日谈判桌/);
         if (s.offers.length) {
           await bot.click(/来电/);
@@ -182,14 +276,25 @@ it("plays a complete GM career through private messages and real Telegram button
   expect(snapshot().gm.tactics).toEqual({ pace: "slow", rotation: "deep", defense: "perimeter" });
   await bot.click(/^下一场$/);
   expect(bot.text).toMatch(/第四节 \d+:\d{2}/);
+  expect(bot.card).toMatchObject({ kind: "clutch", stage: "首轮 G1" });
   const broadcast = bot.text.split("\n").filter((line) => line.startsWith("第四节"));
   await bot.click(/^打一轮$/);
+  expect(bot.card).toMatchObject({ kind: "clutch", stage: "首轮 G7 · 抢七", series: expect.stringContaining("4 – 3") });
+  bot.capture("clutch");
+  const seventh = bot.png;
+  await bot.send("看刚才那场数据");
+  expect(bot.png).toEqual(seventh);
+  await bot.click(/^全场数据$/);
+  expect(bot.text).toContain("Gilgeous-Alexander");
+  await bot.click(/^返回总控$/);
   await bot.click(/^对阵树$/);
   bot.capture("bracket");
   await bot.click(/返回总控/);
   for (let i = 0; i < 4 && snapshot().phase === "PLAYOFFS"; i++) await bot.click(/^打一轮$/);
   expect(snapshot().phase).toBe("DRAFT");
   expect(bot.text).toContain("总冠军");
+  expect(bot.card).toMatchObject({ kind: "dynasty", season: 2027, championTeam: "HOU", championTitles: [2027], titles: [] });
+  expect(bot.methods.slice(-2)).toEqual(["editMessageMedia", "sendPhoto"]);
   await bot.click(/揭晓乐透/);
   expect(bot.text).not.toContain("#1  ");
   await bot.click(/揭晓第/);
@@ -245,6 +350,10 @@ it("plays a complete GM career through private messages and real Telegram button
   expect(snapshot().phase, bot.text).toBe("REGULAR_SEASON");
   expect(snapshot().season).toBe(initial.season + 1);
   await bot.click(/^王朝$/);
+  bot.capture("dynasty");
+  const awardsFrame = bot.png;
+  await bot.send("看王朝荣誉");
+  expect(bot.png).toEqual(awardsFrame);
   const history = snapshot().gm.history[0];
   for (const name of [history.mvp, history.roy, history.dpoy, history.fmvp, history.champion, ...history.allNba]) {
     expect(name).not.toMatch(/未记录|未评出/);

@@ -180,7 +180,17 @@ export function seasonReview(career: GmCareer, state: LeagueState, user: string)
   return `赛季目标${met ? "达成" : "未达成"}${detail}，老板信任 ${before} → ${career.trust}`;
 }
 
-const rounds: Record<string, string> = { R1: "首轮", CONF_SEMI: "分区半决赛", CONF_FINAL: "分区决赛", FINALS: "总决赛" };
+export const rounds: Record<string, string> = { R1: "首轮", CONF_SEMI: "分区半决赛", CONF_FINAL: "分区决赛", FINALS: "总决赛" };
+
+type Play = NonNullable<NonNullable<LeagueGame["box"]>["clutch"]>[number];
+
+export function describePlay(p: Play, prior?: Play) {
+  const clock = p.secondsLeft == null ? "" : `${Math.floor(p.secondsLeft / 60)}:${String(p.secondsLeft % 60).padStart(2, "0")}`;
+  const margin = p.homeScore - p.awayScore;
+  const previous = prior ? prior.homeScore - prior.awayScore : 0;
+  const swing = margin === 0 ? "追平" : margin * previous < 0 ? "反超" : "";
+  return { clock, swing };
+}
 
 export function clutchRecap(state: LeagueState, games: LeagueGame[], user: string | null) {
   const highlights = games.filter((g) => g.type === "PLAYOFF" && g.box?.clutch?.length).map((g) => {
@@ -201,12 +211,8 @@ export function clutchRecap(state: LeagueState, games: LeagueGame[], user: strin
       const close = fourth.filter((p) => p.close);
       const selected = [...(close.length ? close : fourth).slice(-2), ...overtime.slice(-1)];
       const call = selected.map((p) => {
-        const clock = p.secondsLeft == null ? "" : ` ${Math.floor(p.secondsLeft / 60)}:${String(p.secondsLeft % 60).padStart(2, "0")}`;
-        const prior = plays[plays.indexOf(p) - 1];
-        const margin = p.homeScore - p.awayScore;
-        const previous = prior ? prior.homeScore - prior.awayScore : 0;
-        const swing = margin === 0 ? "，追平！" : margin * previous < 0 ? "，反超！" : "";
-        return `${p.period}${clock} · ${teamName(state, p.teamId)} ${p.name} ${p.action}，${p.homeScore}-${p.awayScore}${swing}`;
+        const { clock, swing } = describePlay(p, plays[plays.indexOf(p) - 1]);
+        return `${p.period}${clock ? " " + clock : ""} · ${teamName(state, p.teamId)} ${p.name} ${p.action}，${p.homeScore}-${p.awayScore}${swing ? "，" + swing + "！" : ""}`;
       });
       const stage = g.gameNo === 7 ? " 抢七" : clincher ? " 系列赛收官" : "";
       return `${rounds[g.round ?? ""] ?? "季后赛"} G${g.gameNo}${stage} · ${teamName(state, g.homeTeamId)} ${g.homeScore}-${g.awayScore} ${teamName(state, g.awayTeamId)}\n${call.join("\n")}`;

@@ -1,4 +1,4 @@
-import { loadImage } from "@napi-rs/canvas";
+import { createCanvas, loadImage } from "@napi-rs/canvas";
 import { describe, expect, it } from "vitest";
 import type { SeriesState } from "../src/domain/sim/season";
 import { renderCard, type BroadcastCard } from "../src/telegram/cards";
@@ -39,9 +39,23 @@ const player = {
 
 const trade = {
   kind: "trade", legal: false, matched: false,
-  left: { team: "LAL", assets: ["Nickeil Alexander-Walker", "2029 年首轮签（前三保护）"], outgoing: 31.4, incoming: 42, powerDelta: 1.25 },
+  left: { team: "LAL", assets: [{ name: "Nickeil Alexander-Walker", detail: "SG · 78 OVR · 28 岁 · 31.4M" }, "2029 年首轮签（前三保护）"], outgoing: 31.4, incoming: 42, powerDelta: 1.25 },
   right: { team: "BOS", assets: ["Jaylen Brown"], outgoing: 42, incoming: 31.4, powerDelta: -0.5 },
   risk: "湖人将越过第二土豪线", feedback: "我们需要能立即进入轮换的侧翼球员。",
+} satisfies BroadcastCard;
+
+const clutch = {
+  kind: "clutch", stage: "首轮 G7 · 抢七", series: "OKC 4 – 3 PHX", date: "2027-04-29",
+  home: { team: "OKC", score: 121, leaders: [{ name: "Chet Holmgren", value: 27 }, { name: "Thomas Sorber", value: 13 }, { name: "Ajay Mitchell", value: 9 }] },
+  away: { team: "PHX", score: 84, leaders: [{ name: "Miles Bridges", value: 20 }, { name: "Mark Williams", value: 13 }, { name: "Devin Booker", value: 4 }] },
+  plays: [{ clock: "Q4 0:00", team: "OKC", name: "Shai Gilgeous-Alexander", action: "三分命中", score: "121–84", swing: "" }],
+} satisfies BroadcastCard;
+
+const dynasty = {
+  kind: "dynasty", team: "OKC", champion: "休斯敦 火箭", championTeam: "HOU", season: 2027,
+  mvp: "Nikola Jokić", dpoy: "Tyrese Haliburton", roy: "Cooper Flagg", fmvp: "Fred VanVleet",
+  allNba: ["Nikola Jokić", "Tyrese Haliburton", "Scottie Barnes", "Domantas Sabonis", "Jalen Johnson"],
+  titles: [], championTitles: [2027],
 } satisfies BroadcastCard;
 
 function series(round: SeriesState["round"], conference: SeriesState["conference"], index: number,
@@ -73,8 +87,8 @@ const lottery = {
 } satisfies BroadcastCard;
 
 describe("Telegram broadcast PNG rendering", () => {
-  it("encodes and decodes all six full-size cards", async () => {
-    for (const card of [team, player, trade, bracket, lottery, decision]) {
+  it("encodes and decodes all eight full-size cards", async () => {
+    for (const card of [team, player, trade, bracket, lottery, decision, clutch, dynasty]) {
       const png = renderCard(card);
       const image = await loadImage(png);
       expect(png.subarray(0, 8).toString("hex")).toBe("89504e470d0a1a0a");
@@ -84,6 +98,14 @@ describe("Telegram broadcast PNG rendering", () => {
     }
   });
 
+  it("wraps long championship histories and handles games with no play-by-play", () => {
+    const flags = Array.from({ length: 14 }, (_, i) => 2014 + i);
+    const expanded = renderCard({ ...dynasty, championTitles: flags });
+    expect(expanded.readUInt32BE(20)).toBeGreaterThan(renderCard(dynasty).readUInt32BE(20));
+    const regular = renderCard({ ...clutch, stage: "常规赛", series: "", plays: [] });
+    expect(regular.readUInt32BE(20)).toBeLessThan(renderCard(clutch).readUInt32BE(20));
+  });
+
   it("renders distinct Chinese glyphs and the tail of a wrapped name with unknown potential", () => {
     const unknown = { ...player.ratings, potential: null, potentialLow: null, potentialHigh: null };
     const input = { ...player, ratings: unknown };
@@ -91,6 +113,10 @@ describe("Telegram broadcast PNG rendering", () => {
     expect(renderCard({ ...input, name: input.name.replace("扬", "李") }).equals(normal)).toBe(false);
     expect(renderCard({ ...input, name: input.name + " Jr." }).equals(normal)).toBe(false);
     expect(renderCard(player).equals(normal)).toBe(false);
+    expect(normal.readUInt32BE(20)).toBe(renderCard(player).readUInt32BE(20) - 75);
+    const waiting = renderCard({ ...input, stage: "巅峰期", production: { label: "待开赛" } });
+    const active = renderCard({ ...input, stage: "巅峰期", production: { label: "本赛季 · 1 场", values: ["32.0", "7.0", "4.0", "50.0%", "—"] } });
+    expect(active.readUInt32BE(20)).toBeGreaterThan(waiting.readUInt32BE(20));
   });
 
   it("keeps earlier PNGs immutable across redraws, cache hits and caller mutations", () => {
@@ -124,6 +150,22 @@ describe("Telegram broadcast PNG rendering", () => {
     const firstRound = renderCard({ ...bracket, series: bracket.series.slice(0, 8) });
     expect(firstRound.equals(final)).toBe(false);
     expect(firstRound.equals(renderCard({ ...bracket, series: [] }))).toBe(false);
+  });
+
+  it("keeps both conference connectors inside the same 48 pixel outer margins", async () => {
+    const frame = await loadImage(renderCard(bracket));
+    const ctx = createCanvas(frame.width, frame.height).getContext("2d");
+    ctx.drawImage(frame, 0, 0);
+    for (const y of [439, 1267]) {
+      const row = ctx.getImageData(0, y, frame.width, 1).data;
+      const background = row.slice(0, 4);
+      const pixel = (x: number) => row.slice(4 * x, 4 * x + 4);
+      for (let i = 0; i < 48; i++) {
+        expect(pixel(i)).toEqual(background);
+        expect(pixel(frame.width - 1 - i)).toEqual(background);
+      }
+      expect(pixel(frame.width - 49)).not.toEqual(background);
+    }
   });
 
   it("reveals 14 down to 1 by pick number, including traded origins, without leaking hidden slots", () => {

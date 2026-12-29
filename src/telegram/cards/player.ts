@@ -18,8 +18,9 @@ export function renderPlayer(card: PlayerCard) {
     }
   }
   const traits = lines(card.personality || "待观察", 495, 37);
-  const statsY = 88 + fieldHeight + 45 + 46 * contract.length;
-  const footY = statsY + 579;
+  const productionY = 88 + fieldHeight + 45 + 46 * contract.length;
+  const statsY = productionY + (card.production?.values ? 193 : card.production ? 76 : 0);
+  const footY = statsY + (r.potential == null ? 504 : 579);
   const traitsHeight = Math.max(1, traits.length) * 46 + 55;
   const height = footY + traitsHeight + (tags.length ? 46 * tags.length + 46 : 0) + 8;
   const board = new Board(height, "球探报告", card.team + "    " + card.position + "    " + card.age + " 岁", accent);
@@ -34,15 +35,28 @@ export function renderPlayer(card: PlayerCard) {
   board.text(r.overall, 866, centerY - 15, 187, accent, 245, "center", "display");
   board.text("OVR", 866, centerY + 80, 45, paper, 140, "center");
 
-  board.rect(0, 88 + fieldHeight, width, statsY - 88 - fieldHeight, slate);
+  board.rect(0, 88 + fieldHeight, width, productionY - 88 - fieldHeight, slate);
   board.text("合同", margin, 134 + fieldHeight, 36, muted, 118);
   contract.forEach((row, i) => board.text(row, 206, 134 + fieldHeight + i * 46, 37, paper, 820));
 
-  const potential = r.potential ?? "未知";
+  const stats = card.production;
+  if (stats) {
+    board.text("场均数据", margin, productionY + 39, 34, paper, 310);
+    board.text(stats.label, edge, productionY + 39, 32, muted, 590, "right");
+    const labels = ["得分", "篮板", "助攻", "投篮", "三分"];
+    stats.values?.forEach((value, i) => {
+      const x = margin + (i + 0.5) * (edge - margin) / 5;
+      if (i) board.rect(Math.round(x - 99), productionY + 78, 2, 93, line);
+      board.text(value, x, productionY + 104, 55, accent, 181, "center", "display");
+      board.text(labels[i], x, productionY + 157, 30, muted, 140, "center");
+    });
+    board.rect(margin, statsY, edge - margin, 2, line);
+  }
   const range = r.potentialLow != null && r.potentialHigh != null
     ? "   ( " + r.potentialLow + " – " + r.potentialHigh + " )" : "";
   board.text("能力评估", margin, statsY + 56, 41, paper, 320);
-  board.text("POT   " + potential + range, edge, statsY + 56, 43, gold, 600, "right");
+  const ceiling = r.potential == null ? card.stage : "POT   " + r.potential + range;
+  if (ceiling) board.text(ceiling, edge, statsY + 56, 43, gold, 600, "right");
   board.rect(margin, statsY + 98, edge - margin, 2, line);
 
   const skills = [
@@ -54,13 +68,14 @@ export function renderPlayer(card: PlayerCard) {
     ["潜力", r.potential],
   ] as const;
   skills.forEach(([label, rating], index) => {
+    if (rating == null) return;
     const mid = statsY + 149 + index * 75;
     const color = label === "潜力" ? gold : accent;
     board.text(label, margin, mid, 38, paper, 128);
     board.rect(201, mid - 13, 676, 26, line);
-    if (rating != null) board.rect(201, mid - 13, 676 * Math.max(0, Math.min(rating / 100, 1)), 26, color);
+    board.rect(201, mid - 13, 676 * Math.max(0, Math.min(rating / 100, 1)), 26, color);
     for (let i = 1; i < 10; i++) board.rect(Math.round(201 + 67.6 * i), mid - 13, 4, 26, ink);
-    board.text(rating ?? "未知", edge, mid, rating == null ? 33 : 56, rating == null ? muted : color, 116, "right", "display");
+    board.text(rating, edge, mid, 56, color, 116, "right", "display");
   });
 
   board.rect(0, footY, width, height - footY - 8, slate);

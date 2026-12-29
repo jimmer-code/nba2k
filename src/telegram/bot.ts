@@ -14,6 +14,7 @@ interface View {
   caption?: string;
   rows: [string, Action][][];
   card?: BroadcastCard;
+  highlight?: BroadcastCard;
 }
 interface Panel {
   messageId: number;
@@ -121,7 +122,7 @@ class TelegramApi {
     return body.result as T;
   }
 
-  photo(chatId: number, png: Buffer, caption: string, markup: object, edit?: number) {
+  async photo(chatId: number, png: Buffer, caption: string, markup: object, edit?: number): Promise<TelegramMessage> {
     const data = new FormData();
     data.set("chat_id", String(chatId));
     data.set("reply_markup", JSON.stringify(markup));
@@ -132,20 +133,46 @@ class TelegramApi {
       data.set("caption", caption);
     }
     data.set(edit ? "card" : "photo", new Blob([new Uint8Array(png)], { type: "image/png" }), "gm.png");
-    return this.call<TelegramMessage>(edit ? "editMessageMedia" : "sendPhoto", data);
+    if (!edit) return this.call<TelegramMessage>("sendPhoto", data);
+    return this.call<TelegramMessage>("editMessageMedia", data)
+      .catch(() => this.photo(chatId, png, caption, markup));
   }
 }
 
-function chunks(text: string, limit = 4096) {
+const captionLimit = 1024;
+const messageLimit = 4096;
+
+// The callback contains only ASCII. Neither label length nor any action data
+// (save IDs, names, offer contents) affects its encoded byte length.
+function keyboard(rows: View["rows"]) {
+  const actions = new Map<string, Action>();
+  const token = randomBytes(9).toString("base64url");
+  const inline_keyboard = rows.map((row) => row.map(([text, action]) => {
+    const id = `${token}.${actions.size.toString(36)}`;
+    actions.set(id, action);
+    return { text, callback_data: id };
+  }));
+  return { markup: { inline_keyboard }, actions };
+}
+
+// Count UTF-16 conservatively and never split a supplementary character.
+function splitPage(text: string, limit: number) {
+  if (text.length <= limit) return [text, ""];
+  const paragraph = text.lastIndexOf("\n", limit);
+  if (paragraph > 0) return [text.slice(0, paragraph), text.slice(paragraph + 1).trimStart()];
+  const sentence = text.lastIndexOf("。", limit - 1) + 1;
+  let end = sentence > limit / 2 ? sentence : limit;
+  if (/[\uD800-\uDBFF]/.test(text[end - 1])) end--;
+  return [text.slice(0, end), text.slice(end)];
+}
+
+function chunks(text: string) {
   const pages: string[] = [];
-  while (text.length > limit) {
-    const boundary = text.lastIndexOf("\n", limit);
-    let end = boundary > 0 ? boundary : limit;
-    if (/[\uD800-\uDBFF]/.test(text[end - 1])) end--;
-    pages.push(text.slice(0, end));
-    text = text.slice(end).trimStart();
+  while (text) {
+    const [page, rest] = splitPage(text, messageLimit);
+    pages.push(page);
+    text = rest;
   }
-  if (text) pages.push(text);
   return pages;
 }
 
@@ -292,30 +319,31 @@ export class TelegramBot {
   }
 
   private async deliver(chatId: number, view: View, edit?: Panel) {
-    const actions = new Map<string, Action>();
-    const token = randomBytes(9).toString("base64url");
-    const markup = { inline_keyboard: view.rows.map((row) => row.map(([text, action]) => {
-      const id = `${token}.${actions.size}`;
-      actions.set(id, action);
-      return { text, callback_data: id };
-    })) };
+    const { actions, markup } = keyboard(view.rows);
     const saveId = this.game.currentSaveId();
     const text = plainText(view.text) || "请选择下一步。";
     let remaining = text;
+    if (view.highlight) {
+      try {
+        const frame = await this.render(view.highlight);
+        await this.api.photo(chatId, frame, "", { inline_keyboard: [] }, edit?.messageId);
+        edit = undefined;
+      } catch {
+        // The championship panel still carries the scoring recap and all gameplay actions.
+        console.warn("[telegram] 决胜战图片不可用，继续发送赛季颁奖");
+      }
+    }
     if (view.card) {
       try {
         const png = await this.render(view.card);
-        const [caption, ...more] = chunks(view.caption || text, 1024);
-        const keys = more.length ? { inline_keyboard: [] } : markup;
-        const message = await this.api.photo(chatId, png, caption, keys, edit?.messageId).catch((error) => {
-          if (!edit) throw error;
-          return this.api.photo(chatId, png, caption, keys);
-        });
-        if (!more.length) {
+        const [caption, more] = splitPage(view.caption?.trim() || text, captionLimit);
+        const keys = more ? { inline_keyboard: [] } : markup;
+        const message = await this.api.photo(chatId, png, caption, keys, edit?.messageId);
+        if (!more) {
           this.panel = { messageId: message.message_id, photo: true, actions, saveId };
           return;
         }
-        remaining = more.join("\n");
+        remaining = more;
         edit = undefined;
       } catch {
         // All interactive screens include a playable text version for offline fonts or failed uploads.

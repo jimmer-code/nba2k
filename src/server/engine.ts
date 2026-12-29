@@ -621,7 +621,7 @@ export interface UserGameSummary {
 export interface AdvanceResult {
   days: number;
   gamesPlayed: number;
-  results: { date: string; home: string; away: string; homeScore: number; awayScore: number }[];
+  results: { gameId: string; date: string; home: string; away: string; homeScore: number; awayScore: number }[];
   injuries: { playerId: string; name: string; description: string; weeks: number }[];
   phaseChanged: SeasonPhase | null;
   champion: string | null;

@@ -10,6 +10,37 @@ const keyFile = path.join(temp, "key.json");
 fs.writeFileSync(keyFile, JSON.stringify({ api_key: "test-key" }));
 
 describe("Telegram assistant", () => {
+  it("routes conversational GM requests locally with and without a key", async () => {
+    const game = new TelegramGame({ statePath: path.join(temp, "phrases.json"), seed: 42 });
+    const s = await game.createSave("OKC");
+    const request = vi.fn();
+    for (const file of [keyFile, path.join(temp, "missing")]) {
+      const assistant = new TelegramAssistant({ keyFile: file, fetchImpl: request });
+      const parse = (text: string) => assistant.interpret(text, s);
+      expect(await parse("我想摆烂")).toEqual({ kind: "plan", goal: "REBUILD" });
+      expect(await parse("看王朝荣誉")).toEqual({ kind: "read", query: "history" });
+      expect(await parse("看刚才那场数据")).toEqual({ kind: "recap" });
+      expect(game.play(await parse("看上场比赛数据"), s).text).toContain("还没有完场比赛");
+      const trade = game.play(await parse("谁最值得交易？"), s);
+      expect(trade.text).toContain("年薪");
+      expect(trade.rows[0][0][1]).toMatchObject({ kind: "find" });
+      const wings = game.play(await parse("帮我找个3D侧翼"), s);
+      expect(wings.text).toMatch(/三分 \d+ \/ 外防 \d+/);
+      expect(wings.text).toContain("3D 侧翼");
+      for (const row of wings.rows) {
+        const target = row[0][1];
+        if (target.kind === "read" || target.kind === "plan") continue;
+        const id = target.kind === "trade" ? target.receivePlayers?.[0] : "player" in target ? target.player : null;
+        const player = [...s.league, ...s.freeAgents].find((p) => p.id === id)!;
+        expect(player.teamId).not.toBe(s.team.abbr);
+        expect([player.position, player.secondPosition].some((pos) => pos === "SG" || pos === "SF")).toBe(true);
+        expect(Math.min(player.ratings.threePoint, player.ratings.perimeterD)).toBeGreaterThanOrEqual(70);
+        if ("mode" in target) expect(target.mode).toBe("preview");
+      }
+    }
+    expect(request).not.toHaveBeenCalled();
+  });
+
   it("remembers the plan per save and offers local actions without model requests", async () => {
     const game = new TelegramGame({ statePath: path.join(temp, "chat.json"), seed: 42 });
     const first = await game.createSave("OKC");

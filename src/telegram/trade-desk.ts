@@ -20,6 +20,16 @@ function label(s: TelegramSnapshot, asset: TradeAsset) {
   return `${p.year} ${p.originalTeamId} ${p.round === 1 ? "首轮" : "次轮"}${protection}`;
 }
 
+function cardAsset(s: TelegramSnapshot, asset: TradeAsset) {
+  const p = asset.kind === "PLAYER" && s.league.find((p) => p.id === asset.id);
+  if (!p) return label(s, asset);
+  return { name: p.name, detail: `${p.position} · ${p.overall} OVR · ${p.age} 岁 · ${money(p.salary)}` };
+}
+
+function assetNames(assets: ReturnType<typeof cardAsset>[]) {
+  return assets.map((asset) => typeof asset === "string" ? asset : asset.name).join("、");
+}
+
 function resolveDeal(s: TelegramSnapshot, intent: Trade): Deal {
   const give: TradeAsset[] = [];
   const receive: TradeAsset[] = [];
@@ -74,7 +84,7 @@ function evaluate(service: GameService, s: TelegramSnapshot, deal: Deal, live = 
     const { outgoing, incoming } = validation.salaryCheck.find((c) => c.partyTeamId === teamId)!;
     const before = s.league.filter((p) => p.teamId === teamId);
     const after = s.league.filter((p) => p.teamId === teamId ? !gives.some((a) => a.id === p.id) : receives.some((a) => a.id === p.id));
-    return { team: teamId, outgoing, incoming, assets: gives.map((a) => label(s, a)), powerDelta: strength(after) - strength(before) };
+    return { team: teamId, outgoing, incoming, assets: gives.map((a) => cardAsset(s, a)), powerDelta: strength(after) - strength(before) };
   });
   const limits = seasonMoney(s.season);
   const after = s.cap.totalSalary + left.incoming - left.outgoing;
@@ -89,7 +99,7 @@ function evaluate(service: GameService, s: TelegramSnapshot, deal: Deal, live = 
   const reason = verdict.reasons.find((r) => /球星|重建队|争冠队/.test(r));
   const feedback = [`${approach(verdict)} · ${reply}`, reason].filter(Boolean).join(" ");
   const summary = [left, right].map((side) =>
-    `${side.team} 送出 ${side.assets.join(" + ")}\n${money(side.outgoing)} → ${money(side.incoming)} · 前八人 OVR ${side.powerDelta > 0 ? "+" : ""}${side.powerDelta.toFixed(2)}`);
+    `${side.team} 送出 ${assetNames(side.assets)}\n${money(side.outgoing)} → ${money(side.incoming)} · 前八人 OVR ${side.powerDelta > 0 ? "+" : ""}${side.powerDelta.toFixed(2)}`);
   const text = [...summary, `薪资${matched ? "已配平" : "未配平"} · 规则${legal ? "通过" : "未通过"}`, risk, feedback];
   if (grace) text.push("仅可答复原报价，已过重新出价期限。");
   return { parties, verdict, text, grace, card: { kind: "trade" as const, left, right, legal, matched, risk, feedback } };
@@ -223,7 +233,7 @@ export function tradeDesk(service: GameService, s: TelegramSnapshot, intent: Des
         if (intent.force && !s.godMode) throw new Error("强制交易需要先开启上帝模式。");
         const result = intent.force ? service.godForceTrade(saveId, parties) : service.executeTrade(saveId, parties);
         if (!result.executed) throw new Error(result.validation.issues[0]?.message ?? "交易条件已变化。");
-        return `${intent.force ? "强制交易完成" : "交易成交"} · 送出 ${card.left.assets.join("、")}，得到 ${card.right.assets.join("、")}。`;
+        return `${intent.force ? "强制交易完成" : "交易成交"} · 送出 ${assetNames(card.left.assets)}，得到 ${assetNames(card.right.assets)}。`;
       }
       const rows: Button[][] = [];
       if (canExecute) rows.push([["确认成交", proposal(deal, "execute")]]);

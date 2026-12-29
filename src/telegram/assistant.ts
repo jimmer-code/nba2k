@@ -72,7 +72,59 @@ export function signingOffer(s: TelegramSnapshot, p: TelegramPlayer): Extract<Te
   return { kind: "sign", mode: "preview", player: p.id, years, avgSalary: inSeason ? minimum : p.salary };
 }
 
+const wingRequest = /(?:3|三)\s*(?:&|and|和)?\s*[dＤ]|能投能防的?(?:侧翼|锋线)/i;
+const tradeRequest = /谁最?值得交易|(?:交易|卖掉|送走|兜售|该换)谁|谁(?:该|适合|可以)(?:卖|换|交易)/;
+
+function marketAdvice(s: TelegramSnapshot, wings: boolean): Extract<TelegramIntent, { kind: "advice" }> {
+  const open = s.phase !== "PLAYOFFS" && (s.phase !== "REGULAR_SEASON" || s.date <= `${s.season}-02-06`);
+  const rebuild = s.plan === "REBUILD";
+  const spare = s.roster.filter((p) => !p.noTrade && !p.injured && !s.starters.includes(p));
+  const actions: [string, TelegramIntent][] = [];
+  const lines: string[] = [];
+  if (wings) {
+    // The weaker of shooting and point-of-attack defense limits a 3-and-D role.
+    const grade = (p: TelegramPlayer) => Math.min(p.ratings.threePoint, p.ratings.perimeterD)
+      + (p.ratings.threePoint + p.ratings.perimeterD) / 4 - (rebuild ? Math.max(0, p.age - 25) : 0);
+    const targets = [...s.league, ...s.freeAgents].filter((p) => p.teamId !== s.team.abbr && !p.injured && !p.noTrade
+      && (p.position === "SG" || positionFit(p, "SF")) && p.ratings.threePoint >= 70 && p.ratings.perimeterD >= 70)
+      .sort((a, b) => grade(b) - grade(a) || a.salary - b.salary);
+    lines.push(`按${planName[s.plan]}思路找 3D 侧翼，我会先看三分和外防都在 70 以上的球员。`);
+    for (const target of targets.slice(0, 3)) {
+      const source = target.teamId ?? "自由球员";
+      lines.push(`${target.name} · ${source} ${target.position} · ${target.age} 岁\n三分 ${target.ratings.threePoint} / 外防 ${target.ratings.perimeterD} · ${salaryText(target.salary)}`);
+      const out = spare.filter((p) => target.salary <= p.salary * (s.cap.overFirstApron ? 1 : 1.25) && target.salary >= p.salary * 0.8)
+        .sort((a, b) => a.overall - b.overall)[0];
+      if (target.teamId && open && out) {
+        actions.push([`预演 ${out.name} 换 ${target.name}`, { kind: "trade", mode: "preview", givePlayers: [out.id], receivePlayers: [target.id] }]);
+      } else if (!target.teamId && ["REGULAR_SEASON", "FREE_AGENCY"].includes(s.phase)) {
+        actions.push([`预演签约 · ${target.name}`, signingOffer(s, target)]);
+      } else {
+        actions.push([`查看 ${target.name}`, { kind: "player", player: target.id }]);
+      }
+    }
+    if (!targets.length) lines.push("市场上暂时没有合适人选，可以先从球探报告找年轻侧翼。");
+  } else {
+    const value = (p: TelegramPlayer) => p.overall + Math.min(10, p.salary / 2) - p.morale / 10
+      + (rebuild ? p.age - 25 : Math.min(3, p.yearsLeft));
+    const candidate = spare.sort((a, b) => value(b) - value(a))[0];
+    if (candidate) {
+      const p = candidate;
+      lines.push(`我会先问 ${p.name} 的行情。他是替补，${p.position}、${p.overall} OVR、${p.age} 岁，年薪 ${salaryText(p.salary)}，还剩 ${p.yearsLeft} 年，满意度 ${p.morale}。`);
+      const backup = spare.find((other) => other.id !== p.id && positionFit(other, p.position));
+      lines.push(backup ? `同位置还有 ${backup.name}（${backup.overall} OVR）能接手轮换。` : "这个位置替补偏薄，报价里最好带回同位置球员。");
+      lines.push(rebuild ? "重建期优先要年轻球员和未来首轮。" : "以补强即战力为先，先比几家报价，再决定是否出手。");
+      if (open) actions.push([`询价 · ${p.name}`, { kind: "find", player: p.id }]);
+      actions.push([`查看 ${p.name}`, { kind: "player", player: p.id }]);
+    } else lines.push("可交易的健康替补太少，我会先保留首发，看看能用哪些签位补强。");
+  }
+  if (!open) lines.push("交易窗口已关闭，选秀夜可以重新问价。");
+  if (!actions.length) actions.push(["球探报告", { kind: "read", query: "prospects" }]);
+  return { kind: "advice", answer: lines.join("\n\n"), actions };
+}
+
 export function advise(s: TelegramSnapshot, question = ""): Extract<TelegramIntent, { kind: "advice" }> {
+  if (wingRequest.test(question)) return marketAdvice(s, true);
+  if (tradeRequest.test(question)) return marketAdvice(s, false);
   const contract = question.match(/^(?:我想知道|我们|你觉得|副总[，, ]*)?(?:(?:要不要|该不该|值得|该|能否|能不能)?续约(.+?)|(.+?)(?:该不该|要不要|值得|该|能否|能不能)续约)[吗呢？?。]*$/);
   const subject = (contract?.[1] ?? contract?.[2])?.trim();
   if (subject && !/谁|哪些|怎么|建议|合同|球员/.test(subject)) {
@@ -205,6 +257,7 @@ export class TelegramAssistant {
   }
 
   async interpret(text: string, snapshot: TelegramSnapshot): Promise<TelegramIntent> {
+    if (wingRequest.test(text) || tradeRequest.test(text)) return advise(snapshot, text);
     const direct = deterministicIntent(text);
     if (direct) return direct;
     const local = () => advise(snapshot, text);

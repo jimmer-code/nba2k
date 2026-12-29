@@ -1,7 +1,9 @@
 import type { GameService } from "../core";
 import { LINEUP_POSITIONS } from "../domain/positions";
+import { rounds } from "../domain/gmSeason";
 import { CBA, seasonMoney } from "../domain/salary";
 import type { BroadcastCard } from "./cards";
+import type { DynastyCard, PlayerCard } from "./cards/types";
 import { planName, signingOffer } from "./assistant";
 import type { TelegramPlayer, TelegramSnapshot } from "./game";
 import { money, resolvePlayer, shortId } from "./players";
@@ -13,12 +15,12 @@ export interface Screen {
   caption?: string;
   rows: Button[][];
   card?: BroadcastCard;
+  highlight?: BroadcastCard;
 }
 
 const phases: Record<string, string> = {
   REGULAR_SEASON: "常规赛", PLAYOFFS: "季后赛", DRAFT: "选秀夜", FREE_AGENCY: "自由市场", OFFSEASON: "休赛期",
 };
-const rounds: Record<string, string> = { R1: "首轮", CONF_SEMI: "分区半决赛", CONF_FINAL: "分区决赛", FINALS: "总决赛" };
 
 export const read = (label: string, query: ReadQuery, page = 0): Button => [label, { kind: "read", query, page }];
 const advance = (label: string, scope: AdvanceScope): Button => [label, { kind: "advance", scope }];
@@ -132,6 +134,7 @@ export function home(s: TelegramSnapshot, result?: string, showTeam = false): Sc
   const breaking = headlines.find((item) => item.startsWith("交易完成"));
   if (s.date === deadline && breaking) headlines.unshift(...headlines.splice(headlines.indexOf(breaking), 1));
   if (headlines.length) lines.push("", "联盟快讯", ...headlines.slice(0, gm.pending ? 2 : 3));
+  if (s.form.length && s.phase === "REGULAR_SEASON") rows.push([["上场战报", { kind: "recap" }]]);
   rows.push([read("阵容", "roster"), read("副总建议", "report"), read("联盟新闻", "events")]);
   rows.push([read("薪资与资产", "cap"), read("王朝", "history"), read(s.godMode ? "上帝模式 · 开" : "上帝模式", "god")]);
   const caption = [!team.wins && !team.losses ? gm.goalText : "", ...lines,
@@ -144,6 +147,19 @@ export function pager(query: ReadQuery, page: number, count: number, size: numbe
   if (page > 0) buttons.push(read("上一页", query, page - 1));
   if ((page + 1) * size < count) buttons.push(read("下一页", query, page + 1));
   return buttons.length ? [buttons] : [];
+}
+
+export function dynastyCard(s: TelegramSnapshot, page = 0): DynastyCard | undefined {
+  const h = s.gm.history[page];
+  if (!h) return;
+  const years = (team: string | null) => s.gm.history
+    .filter((entry) => team && entry.championTeam === team && entry.season <= h.season)
+    .map((entry) => entry.season).sort((a, b) => a - b);
+  return {
+    kind: "dynasty", season: h.season, champion: h.champion, championTeam: h.championTeam,
+    mvp: h.mvp, dpoy: h.dpoy, fmvp: h.fmvp, roy: h.roy, allNba: h.allNba,
+    team: s.team.abbr, titles: years(s.team.abbr), championTitles: years(h.championTeam),
+  };
 }
 
 function playerList(s: TelegramSnapshot, source: "roster" | "free_agents" | "prospects", page: number) {
@@ -168,6 +184,19 @@ function playerList(s: TelegramSnapshot, source: "roster" | "free_agents" | "pro
   return detail(lines.join("\n\n"), rows);
 }
 
+function production(s: TelegramSnapshot, p: TelegramPlayer): PlayerCard["production"] {
+  if (p.scouting) return;
+  const stats = p.stats;
+  if (!stats) return { label: s.form.length ? "本季尚未出场" : "待开赛" };
+  const label = stats.season < s.season ? "上赛季" : s.phase === "PLAYOFFS" ? "本季含季后赛" : "本赛季";
+  const average = (total: number) => (total / stats.g).toFixed(1);
+  const percent = (made: number, attempts: number) => attempts ? (100 * made / attempts).toFixed(1) + "%" : "—";
+  return {
+    label: `${label} · ${stats.g} 场`,
+    values: [average(stats.pts), average(stats.reb), average(stats.ast), percent(stats.fgm, stats.fga), percent(stats.tpm, stats.tpa)],
+  };
+}
+
 export function playerPage(s: TelegramSnapshot, intent: Extract<TelegramIntent, { kind: "player" }>) {
   const p = resolvePlayer([...s.league, ...s.freeAgents, ...s.prospects], intent.player);
   const { ratings: r, scouting } = p;
@@ -180,12 +209,18 @@ export function playerPage(s: TelegramSnapshot, intent: Extract<TelegramIntent, 
   const free = p.status === "FREE_AGENT";
   const contract = scouting ? `待选新秀 · 模板 ${scouting.comparison}` : free ? `要价 ${money(p.salary)}` : `${money(p.salary)} / ${p.yearsLeft} 年`;
   const status = scouting ? "考察中" : free ? "自由球员" : p.injured ? "伤停" : p.morale < 40 ? "不满" : p.morale >= 75 ? "积极" : "稳定";
+  const stage = p.age < 26 ? "成长期" : p.age <= 31 && p.overall >= 80 ? "巅峰期" : "维持期";
+  const stats = production(s, p);
   const lines = [
     `${p.name} · ${p.position} · ${p.age} 岁`,
-    `${p.overall} OVR / ${p.potential ?? "待评"} POT · ${contract}`,
+    `${p.overall} OVR / ${p.potential == null ? stage : p.potential + " POT"} · ${contract}`,
     `${personality} · ${tags.join("、")} · ${p.injury ?? status}`,
     `三分 ${r.threePoint} · 组织 ${r.playmaking} · 篮板 ${r.rebounding} · 外防 ${r.perimeterD} · 内防 ${r.interiorD}`,
   ];
+  if (stats?.values) {
+    const [pts, reb, ast, fg, three] = stats.values;
+    lines.push(`${stats.label} · 场均 ${pts} 分 / ${reb} 篮板 / ${ast} 助攻 · 投篮 ${fg} / 三分 ${three}`);
+  } else if (stats) lines.push(stats.label);
   const rows: Button[][] = [];
   if (scouting) {
     lines.push("", `模板 · ${scouting.comparison}`, `上限区间 ${scouting.floor}–${scouting.ceiling} · 置信度 ${Math.round(scouting.confidence * 100)}%`,
@@ -204,7 +239,8 @@ export function playerPage(s: TelegramSnapshot, intent: Extract<TelegramIntent, 
   if (s.godMode && !scouting) lines.push(`上帝模式 · 可输入「把 ${p.name} 的三分调到 95」。`);
   if (intent.source) rows.push([read("返回名单", intent.source, intent.page)]);
   return detail(lines.join("\n"), rows, { kind: "player", team: p.teamId ?? (scouting ? "DRAFT" : "FA"), name: p.name,
-    position: p.position, age: p.age, contract, status, ratings: r, morale: scouting ? null : p.morale, personality, tags });
+    position: p.position, age: p.age, contract, status, ratings: r, morale: scouting ? null : p.morale, personality, tags,
+    stage: p.potential == null ? stage : undefined, production: stats });
 }
 
 export function signPage(s: TelegramSnapshot, player: TelegramPlayer, preview: ReturnType<GameService["previewFaOffer"]>) {
@@ -320,13 +356,13 @@ export function readPage(s: TelegramSnapshot, query: ReadQuery, page = 0): Scree
       return detail([`联盟快讯 · ${s.date}`, ...items].join("\n\n"), pager(query, page, news.length, 5));
     }
     case "history": {
-      const seasons = [...gm.history].sort((a, b) => b.season - a.season);
+      const seasons = gm.history;
       const h = seasons[page];
       if (!h) return detail(`${team.name} · 开创王朝\n首个赛季结束后，这里会记录总冠军、个人奖项和球队里程碑。\n本季目标 · ${gm.goalText}`, []);
       const lines = [`${h.season} 年 · 总冠军 ${h.champion}`, `总决赛 MVP  ${h.fmvp}`,
         `MVP  ${h.mvp}`, `DPOY  ${h.dpoy}`, `ROY  ${h.roy}`, "", "最佳阵容", ...h.allNba,
         "", ...h.milestones, ...h.steals.map((steal) => "选秀捡漏 · " + steal)];
-      return detail(lines.join("\n"), pager(query, page, seasons.length, 1));
+      return detail(lines.join("\n"), pager(query, page, seasons.length, 1), dynastyCard(s, page));
     }
     case "tactics": return tacticsPage(s);
     case "bracket": {

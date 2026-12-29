@@ -9,6 +9,7 @@ import type { LeagueState } from "@/domain/sim/season";
 interface HistoryEntry {
   season: number;
   champion: string;
+  championTeam: string | null;
   mvp: string;
   dpoy: string;
   roy: string;
@@ -20,7 +21,7 @@ interface HistoryEntry {
 
 function history(saveId: string) {
   const rows = getDb().select({
-    season: awards.season, type: awards.type, detail: awards.detail, player: players.name, team: teams.name,
+    season: awards.season, type: awards.type, detail: awards.detail, player: players.name, team: teams.name, abbr: teams.abbr,
   }).from(awards)
     .leftJoin(players, eq(players.id, awards.playerId))
     .leftJoin(teams, eq(teams.id, awards.teamId))
@@ -29,12 +30,13 @@ function history(saveId: string) {
   const seasons = new Map<number, HistoryEntry>();
   for (const row of rows) {
     const entry: HistoryEntry = seasons.get(row.season) ?? {
-      season: row.season, champion: "未记录", mvp: "未记录", dpoy: "未记录", roy: "未评出", fmvp: "未记录",
+      season: row.season, champion: "未记录", championTeam: null, mvp: "未记录", dpoy: "未记录", roy: "未评出", fmvp: "未记录",
       allNba: [], milestones: [], steals: [],
     };
     switch (row.type) {
       case "CHAMPION":
         entry.champion = row.detail ?? row.team ?? "未记录";
+        entry.championTeam = row.abbr;
         entry.milestones.push(`冠军旗帜 · ${row.season} 年 ${entry.champion}`);
         break;
       case "MVP": if (row.player) entry.mvp = row.player; break;

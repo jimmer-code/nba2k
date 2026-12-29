@@ -3,8 +3,11 @@ import type { TradeCard } from "./types";
 
 function assets(side: TradeCard["left"]) {
   return side.assets.map(asset => {
-    const rows = lines(asset, 444, 36);
-    return rows.length > 1 && lines(asset, 444, 32).length === 1 ? [asset] : rows;
+    const name = typeof asset === "string" ? asset : asset.name;
+    const rows = lines(name, 444, 36);
+    const title = rows.length > 1 && lines(name, 444, 32).length === 1 ? [name] : rows;
+    const detail = typeof asset === "string" ? "" : asset.detail;
+    return { title, detail, height: title.length * 46 + (detail ? 47 : 0) };
   });
 }
 
@@ -13,7 +16,7 @@ export function renderTrade(card: TradeCard) {
   const lists = sides.map(assets);
   const count = Math.max(lists[0].length, lists[1].length, 1);
   const rows = Array.from({ length: count }, (_, i) =>
-    30 + Math.max(lists[0][i]?.length ?? 0, lists[1][i]?.length ?? 0, 1) * 46);
+    30 + Math.max(lists[0][i]?.height ?? 0, lists[1][i]?.height ?? 0, 46));
   const salaryY = 293 + rows.reduce((sum, height) => sum + height, 0);
   const risk = lines(card.risk, 974, 37);
   const feedback = lines(card.feedback, 974, 37);
@@ -42,10 +45,11 @@ export function renderTrade(card: TradeCard) {
       if (i) board.rect(center - 222, y, 444, 2, line);
       const entry = lists[column][i];
       if (!i && !entry) board.text("无", center, y + height / 2, 35, muted, 444, "center");
-      entry?.forEach((row, n) => {
-        const baseline = y + height / 2 + (n - (entry.length - 1) / 2) * 46;
-        board.text(row, center, baseline, 36, paper, 444, "center");
-      });
+      if (entry) {
+        const top = y + (height - entry.height) / 2;
+        entry.title.forEach((row, n) => board.text(row, center, top + 23 + 46 * n, 36, paper, 444, "center"));
+        if (entry.detail) board.text(entry.detail, center, top + entry.height - 22, 31, accent, 452, "center");
+      }
       y += height;
     });
 

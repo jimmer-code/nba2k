@@ -1,5 +1,7 @@
 import { renderBracket } from "./bracket";
+import { renderClutch } from "./clutch";
 import { renderDecision } from "./decision";
+import { renderDynasty } from "./dynasty";
 import { renderLottery } from "./lottery";
 import { renderPlayer } from "./player";
 import { renderTeam } from "./team";
@@ -15,6 +17,8 @@ function draw(card: BroadcastCard) {
     case "player": return renderPlayer(card);
     case "trade": return renderTrade(card);
     case "bracket": return renderBracket(card);
+    case "clutch": return renderClutch(card);
+    case "dynasty": return renderDynasty(card);
     case "lottery": return renderLottery(card);
   }
 }

@@ -45,11 +45,16 @@ export interface PlayerCard {
   morale: number | null;
   personality: string;
   tags: string[];
+  stage?: string;
+  production?: {
+    label: string;
+    values?: [string, string, string, string, string];
+  };
 }
 
 interface Side {
   team: string;
-  assets: string[];
+  assets: (string | { name: string; detail: string })[];
   outgoing: number;
   incoming: number;
   powerDelta: number;
@@ -80,4 +85,35 @@ export interface LotteryCard {
   revealed: number;
 }
 
-export type BroadcastCard = TeamCard | DecisionCard | PlayerCard | TradeCard | BracketCard | LotteryCard;
+interface BoxSide {
+  team: string;
+  score: number;
+  leaders: { name: string; value: number }[];
+}
+
+export interface ClutchCard {
+  kind: "clutch";
+  date: string;
+  stage: string;
+  series: string;
+  home: BoxSide;
+  away: BoxSide;
+  plays: { clock: string; team: string; name: string; action: string; score: string; swing: string }[];
+}
+
+export interface DynastyCard {
+  kind: "dynasty";
+  season: number;
+  champion: string;
+  championTeam: string | null;
+  fmvp: string;
+  mvp: string;
+  dpoy: string;
+  roy: string;
+  allNba: string[];
+  team: string;
+  titles: number[];
+  championTitles: number[];
+}
+
+export type BroadcastCard = TeamCard | DecisionCard | PlayerCard | TradeCard | BracketCard | LotteryCard | ClutchCard | DynastyCard;

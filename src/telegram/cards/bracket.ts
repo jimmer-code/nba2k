@@ -13,7 +13,7 @@ function pair(series: SeriesState | undefined, top?: string | null, bottom?: str
 function conferenceTree(board: Board, card: BracketCard, conf: Conference, start: number) {
   const series = card.series.filter(s => s.conference === conf);
   const color = conf === "EAST" ? "#74bdff" : "#ff8d78";
-  const centers = [179, 540, 901];
+  const centers = [179, 525, 871];
   const columnNames = [conf === "EAST" ? "东部首轮" : "西部首轮", "分区半决赛", "分区决赛"];
   const rounds = ["R1", "CONF_SEMI", "CONF_FINAL"] as const;
   let previous: (SeriesState | undefined)[] = [];
@@ -34,10 +34,12 @@ function conferenceTree(board: Board, card: BracketCard, conf: Conference, start
       const middle = start + spacing * (slot + 0.5) - 69;
       if (column) {
         const rise = spacing / 4;
-        board.rect(center - 230, middle - rise - 2, 52, 4, color);
-        board.rect(center - 230, middle + rise - 2, 52, 4, color);
-        board.rect(center - 182, middle - rise, 4, rise * 2, color);
-        board.rect(center - 182, middle - 2, 51, 4, color);
+        const left = centers[column - 1] + 131;
+        const joint = (centers[column - 1] + center) / 2;
+        board.rect(left, middle - rise - 2, joint + 2 - left, 4, color);
+        board.rect(left, middle + rise - 2, joint + 2 - left, 4, color);
+        board.rect(joint - 2, middle - rise, 4, rise * 2, color);
+        board.rect(joint - 2, middle - 2, center - 131 - joint + 2, 4, color);
       }
       pair(game, top, bottom).forEach(({ id, score }, row) => {
         const team = id && abbr(id);
@@ -55,9 +57,10 @@ function conferenceTree(board: Board, card: BracketCard, conf: Conference, start
   }
 
   const y = start + 207;
-  board.rect(edge, y - 2, 26, 4, color);
+  const right = centers[2] + 131;
+  board.rect(right, y - 2, edge - right, 4, color);
   const target = conf === "EAST" ? 724 : 914;
-  board.rect(1054, Math.min(y, target), 4, Math.abs(target - y), color);
+  board.rect(edge - 4, Math.min(y, target), 4, Math.abs(target - y), color);
   return previous[0]?.winnerId;
 }
 
