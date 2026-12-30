@@ -234,6 +234,7 @@ export class TelegramBot {
       ],
     });
     let offset = 0;
+    console.log(`[telegram] polling started (owner=${this.config.ownerId.slice(0, 3)}***)`);
     while (!this.stopping) {
       try {
         const updates = await this.api.call<TelegramUpdate[]>("getUpdates", {
@@ -261,8 +262,14 @@ export class TelegramBot {
     const query = update.callback_query;
     const message = query ? query.message : update.message;
     const sender = query ? query.from.id : message?.from?.id;
-    if (!message || !this.authorised(sender, message.chat) || (!query && !message.text)) return;
-    if (!this.game.shouldProcessUpdate(update.update_id)) return;
+    if (!message || !this.authorised(sender, message.chat) || (!query && !message.text)) {
+      console.warn(`[telegram] ignored update=${update.update_id} chatType=${message?.chat?.type ?? "none"} senderMatch=${String(sender ?? "") === this.config.ownerId} hasText=${Boolean(query || message?.text)}`);
+      return;
+    }
+    if (!this.game.shouldProcessUpdate(update.update_id)) {
+      console.warn(`[telegram] skipped stale update=${update.update_id}`);
+      return;
+    }
     // Persist the offset before gameplay. Delivery retries may redraw a panel, never replay the move.
     this.game.markUpdateProcessed(update.update_id);
     const previous = this.panel;
